@@ -1,4 +1,4 @@
-# cnn
+# Convolutional Neural Networks (CNN)
 
 The convolutional-network bundle of the Silver numerical stack. It owns the
 representation of a multi-channel feature map, the convolution family (direct,
