@@ -1,0 +1,489 @@
+import * from math;
+import * from ndarray;
+
+import { ArgumentException, LengthException, IndexOutOfRangeException } from exception;
+
+import * from feature_map;
+import * from padding;
+import * from convolution;
+import * from pooling;
+import * from normalization;
+import * from activation;
+import * from interpolation;
+import * from boxes;
+import * from suppression;
+import * from region_of_interest;
+import * from blocks;
+import * from dense_network;
+import * from depthwise_network;
+
+void main() {
+    featureMapChecks();
+    paddingChecks();
+    convolutionChecks();
+    transposedConvolutionChecks();
+    poolingChecks();
+    normalizationChecks();
+    activationChecks();
+    interpolationChecks();
+    boxChecks();
+    suppressionChecks();
+    regionChecks();
+    blockChecks();
+    printline("all convolutional network checks passed");
+}
+void featureMapChecks() {
+    FeatureMap map = FeatureMap.fromRows([
+        [1.0, 2.0],
+        [3.0, 4.0]
+    ]);
+    requireTrue(map.channels() == 1, "a map built from rows holds one channel");
+    requireTrue(map.height() == 2 && map.width() == 2, "the shape of the map");
+    requireClose(map.at(0, 1, 1), 4.0, 1e-12, "the last cell of the map");
+    requireClose(map.atPosition(0, 2), 3.0, 1e-12, "the flattened position of the map");
+
+    FeatureMap second = FeatureMap.filled(1, 2, 2, 0.5);
+    FeatureMap sum = map.added(second);
+    requireClose(sum.at(0, 0, 0), 1.5, 1e-12, "the first cell of the sum");
+    FeatureMap scaled = sum.scaled(2.0);
+    requireClose(scaled.at(0, 1, 1), 9.0, 1e-12, "the last cell after scaling");
+
+    FeatureMap joined = FeatureMap.concatenated(map, second);
+    requireTrue(joined.channels() == 2, "concatenation joins channels");
+    requireClose(joined.at(1, 0, 1), 0.5, 1e-12, "a value of the second channel");
+    FeatureMap slice = joined.channelSlice(1, 1);
+    requireClose(slice.at(0, 0, 0), 0.5, 1e-12, "a channel slice keeps the values");
+
+    bool refused = false;
+    try {
+        FeatureMap bad = new FeatureMap(1, -1, 2);
+    } catch (ArgumentException e) {
+        refused = true;
+    }
+    requireTrue(refused, "a negative shape is refused");
+
+    bool outside = false;
+    try {
+        float64 value = map.at(0, 2, 0);
+    } catch (IndexOutOfRangeException e) {
+        outside = true;
+    }
+    requireTrue(outside, "an out of range cell is refused");
+}
+void paddingChecks() {
+    FeatureMap map = FeatureMap.fromRows([
+        [1.0, 2.0],
+        [3.0, 4.0]
+    ]);
+    FeatureMap zeros = Padding.uniform(1, PaddingMode.Zeros).applyTo(map);
+    requireTrue(zeros.height() == 4 && zeros.width() == 4, "zero padding grows the grid");
+    requireClose(zeros.at(0, 0, 0), 0.0, 1e-12, "a padded cell is zero");
+    requireClose(zeros.at(0, 2, 2), 4.0, 1e-12, "an original cell keeps its value");
+
+    FeatureMap replicated = Padding.uniform(1, PaddingMode.Replicate).applyTo(map);
+    requireClose(replicated.at(0, 0, 0), 1.0, 1e-12, "replication repeats the top left corner");
+    requireClose(replicated.at(0, 3, 3), 4.0, 1e-12, "replication repeats the bottom right corner");
+
+    FeatureMap reflected = Padding.uniform(1, PaddingMode.Reflect).applyTo(map);
+    requireClose(reflected.at(0, 0, 0), 4.0, 1e-12, "reflection mirrors without repeating the edge");
+    requireClose(reflected.at(0, 0, 1), 3.0, 1e-12, "a reflected neighbour of the corner");
+
+    FeatureMap circular = Padding.uniform(1, PaddingMode.Circular).applyTo(map);
+    requireClose(circular.at(0, 0, 0), 4.0, 1e-12, "circular padding wraps both axes");
+
+    Padding same = Padding.forSameWindows(5, 5, 3, 3, 1, 1);
+    requireTrue(same.left() == 1 && same.right() == 1 && same.top() == 1 && same.bottom() == 1, "same padding for a three by three kernel");
+    Padding sameWide = Padding.forSameWindows(7, 7, 2, 2, 1, 1);
+    requireTrue(sameWide.left() == 0 && sameWide.right() == 1, "an odd total padding goes to the right");
+}
+void convolutionChecks() {
+    FeatureMap map = FeatureMap.fromRows([
+        [1.0, 2.0, 3.0],
+        [4.0, 5.0, 6.0],
+        [7.0, 8.0, 9.0]
+    ]);
+    ConvolutionLayer layer = new ConvolutionLayer(1, 1, 3, 3, Padding.none());
+    for (int kernelRow = 0; kernelRow < 3; kernelRow++) {
+        for (int kernelColumn = 0; kernelColumn < 3; kernelColumn++) {
+            float64 value = 0.0;
+            if (kernelRow == 0 && kernelColumn == 0) { value = -1.0; }
+            if (kernelRow == 2 && kernelColumn == 2) { value = 1.0; }
+            layer.setWeight(0, 0, kernelRow, kernelColumn, value);
+        }
+    }
+    layer.setBias(0, 0.5);
+    FeatureMap result = layer.forward(map);
+    requireTrue(result.channels() == 1 && result.height() == 1 && result.width() == 1, "a kernel equal to the map makes one window");
+    requireClose(result.at(0, 0, 0), 8.5, 1e-12, "the weighted corners plus the bias");
+    requireTrue(layer.fanIn() == 9 && layer.fanOut() == 9, "the fan of a nine cell kernel");
+
+    ConvolutionLayer padded = new ConvolutionLayer(1, 1, 3, 3, Padding.uniform(1, PaddingMode.Zeros));
+    for (int kernelRow = 0; kernelRow < 3; kernelRow++) {
+        for (int kernelColumn = 0; kernelColumn < 3; kernelColumn++) {
+            padded.setWeight(0, 0, kernelRow, kernelColumn, 0.0);
+        }
+    }
+    padded.setWeight(0, 0, 1, 1, 1.0);
+    FeatureMap sameShape = padded.forward(map);
+    requireTrue(sameShape.height() == 3 && sameShape.width() == 3, "padding preserves the window count");
+    requireClose(sameShape.at(0, 0, 0), 1.0, 1e-12, "the top left cell of the identity kernel");
+    requireClose(sameShape.at(0, 2, 2), 9.0, 1e-12, "the bottom right cell of the identity kernel");
+
+    // Two channels in, two channels out, with the identity weight in each
+    // channel and a cross-channel weight of zero.
+    float64[] values = [];
+    values.add(1.0); values.add(2.0); values.add(3.0);
+    values.add(4.0); values.add(5.0); values.add(6.0);
+    FeatureMap twoChannels = FeatureMap.fromValues(values, 2, 1, 3);
+    ConvolutionLayer pointwise = new ConvolutionLayer(2, 2, 1, 1, Padding.none(), 1, 1, 1, 1, 1, false);
+    pointwise.setWeight(0, 0, 0, 0, 1.0);
+    pointwise.setWeight(1, 1, 0, 0, 1.0);
+    FeatureMap projected = pointwise.forward(twoChannels);
+    requireTrue(projected.channels() == 2, "a pointwise convolution keeps the channel count");
+    requireClose(projected.at(1, 0, 2), 6.0, 1e-12, "the second channel is projected unchanged");
+
+    // Grouped convolution: with two groups, each output channel sees only
+    // the matching input channel.
+    ConvolutionLayer grouped = new ConvolutionLayer(2, 2, 1, 1, Padding.none(), 1, 1, 1, 1, 2, false);
+    grouped.setWeight(0, 0, 0, 0, 1.0);
+    grouped.setWeight(1, 0, 0, 0, 1.0);
+    FeatureMap groupedResult = grouped.forward(twoChannels);
+    requireClose(groupedResult.at(0, 0, 0), 1.0, 1e-12, "the first group reads the first channel");
+    requireClose(groupedResult.at(1, 0, 0), 4.0, 1e-12, "the second group reads the second channel");
+
+    ConvolutionLayer dilated = new ConvolutionLayer(1, 1, 2, 2, Padding.none(), 1, 1, 2, 2, 1, false);
+    requireTrue(dilated.outputHeight(5) == 3, "a dilated kernel skips input cells");
+    bool tooBig = false;
+    try {
+        FeatureMap bad = dilated.forward(FeatureMap.filled(1, 2, 2, 1.0));
+    } catch (ArgumentException e) {
+        tooBig = true;
+    }
+    requireTrue(tooBig, "a kernel that does not fit is refused");
+}
+void transposedConvolutionChecks() {
+    FeatureMap map = FeatureMap.fromRows([
+        [2.0]
+    ]);
+    TransposedConvolutionLayer layer = new TransposedConvolutionLayer(1, 1, 2, 2, Padding.none(), 1, 1, 1, 1, 1, false);
+    for (int kernelRow = 0; kernelRow < 2; kernelRow++) {
+        for (int kernelColumn = 0; kernelColumn < 2; kernelColumn++) {
+            layer.setWeight(0, 0, kernelRow, kernelColumn, 1.0);
+        }
+    }
+    FeatureMap result = layer.forward(map);
+    requireTrue(result.height() == 2 && result.width() == 2, "a transposed two by two kernel grows the grid by one");
+    requireClose(result.at(0, 1, 1), 2.0, 1e-12, "every output cell receives the input value");
+
+    TransposedConvolutionLayer strided = new TransposedConvolutionLayer(1, 1, 1, 1, Padding.none(), 2, 2, 1, 1, 1, false);
+    strided.setWeight(0, 0, 0, 0, 1.0);
+    FeatureMap twoByTwo = FeatureMap.filled(1, 2, 2, 2.0);
+    FeatureMap grown = strided.forward(twoByTwo);
+    requireTrue(grown.height() == 3 && grown.width() == 3, "a stride of two separates two input cells by two output cells");
+    requireClose(grown.at(0, 0, 0), 2.0, 1e-12, "the first strided position");
+    requireClose(grown.at(0, 0, 1), 0.0, 1e-12, "an output position between two strided inputs");
+    requireClose(grown.at(0, 2, 2), 2.0, 1e-12, "the last strided position");
+
+    bool refused = false;
+    try {
+        float64 weight = layer.weight(0, 1, 0, 0);
+    } catch (ArgumentException e) {
+        refused = true;
+    }
+    requireTrue(refused, "an output channel outside the group is refused");
+}
+
+void poolingChecks() {
+    float64[] values = [];
+    for (int value = 1; value <= 16; value++) {
+        values.add(float64(value));
+    }
+    FeatureMap map = FeatureMap.fromValues(values, 1, 4, 4);
+
+    MaximumPooling maxima = new MaximumPooling(2, 2, Padding.none(), 2, 2);
+    FeatureMap maxResult = maxima.forward(map);
+    requireTrue(maxResult.height() == 2 && maxResult.width() == 2, "two by two pooling halves the grid");
+    requireClose(maxResult.at(0, 0, 0), 6.0, 1e-12, "the maximum of the first pooling window");
+    requireClose(maxResult.at(0, 1, 1), 16.0, 1e-12, "the maximum of the last pooling window");
+
+    AveragePooling averages = new AveragePooling(2, 2, Padding.none(), 2, 2);
+    FeatureMap averageResult = averages.forward(map);
+    requireClose(averageResult.at(0, 0, 0), 3.5, 1e-12, "the mean of the first pooling window");
+    requireClose(averageResult.at(0, 1, 1), 13.5, 1e-12, "the mean of the last pooling window");
+
+    AdaptiveAveragePooling adaptive = new AdaptiveAveragePooling(2, 2);
+    FeatureMap adaptiveResult = adaptive.forward(map);
+    requireClose(adaptiveResult.at(0, 0, 0), 3.5, 1e-12, "adaptive average pooling over the same grid");
+    FeatureMap pooled = AdaptiveAveragePooling.global().forward(map);
+    requireClose(pooled.at(0, 0, 0), 8.5, 1e-12, "global average pooling answers the mean of the map");
+    FeatureMap largest = AdaptiveMaximumPooling.global().forward(map);
+    requireClose(largest.at(0, 0, 0), 16.0, 1e-12, "global maximum pooling answers the largest cell");
+
+    MaximumPooling floored = new MaximumPooling(2, 2, Padding.none(), 2, 2, 1, 1, false);
+    MaximumPooling ceiling = new MaximumPooling(2, 2, Padding.none(), 2, 2, 1, 1, true);
+    requireTrue(floored.outputWidth(3) == 1 && ceiling.outputWidth(3) == 2, "ceil mode keeps a final partial window");
+
+    AveragePooling unpadded = new AveragePooling(2, 2, Padding.uniform(1, PaddingMode.Zeros), 2, 2, false);
+    FeatureMap unpaddedResult = unpadded.forward(FeatureMap.fromRows([
+        [1.0, 2.0],
+        [3.0, 4.0]
+    ]));
+    requireClose(unpaddedResult.at(0, 0, 0), 1.0, 1e-12, "a padding divisor that excludes padded cells");
+    requireClose(unpaddedResult.at(0, 1, 1), 4.0, 1e-12, "the last window of an unpadded divisor sees only the bottom right cell");
+}
+
+void normalizationChecks() {
+    float64[] values = [1.0, 3.0];
+    FeatureMap map = FeatureMap.fromValues(values, 1, 1, 2);
+    BatchNormalization fresh = new BatchNormalization(1);
+    FeatureMap unchanged = fresh.apply(map);
+    requireClose(unchanged.atPosition(0, 1), 3.0, 1e-4, "a fresh batch normalization is nearly the identity on inference");
+
+    BatchNormalization configured = new BatchNormalization(1);
+    configured.setRunningMean(0, 1.0);
+    configured.setRunningVariance(0, 4.0);
+    configured.setScale(0, 2.0);
+    configured.setShift(0, 0.5);
+    FeatureMap normalized = configured.apply(map);
+    requireClose(normalized.atPosition(0, 0), 0.5, 1e-12, "running statistics with a scale and a shift");
+    requireClose(normalized.atPosition(0, 1), 2.5, 1e-4, "the second cell after normalization");
+
+    float64[] firstBatch = [1.0, 3.0];
+    float64[] secondBatch = [3.0, 5.0];
+    FeatureMap[] batch = [];
+    batch.add(FeatureMap.fromValues(firstBatch, 1, 1, 2));
+    batch.add(FeatureMap.fromValues(secondBatch, 1, 1, 2));
+    float64[] means = fresh.estimateMean(batch);
+    requireClose(means[0], 3.0, 1e-12, "the mean over a two-sample batch");
+    float64[] variances = fresh.estimateVariance(batch, 3.0);
+    requireClose(variances[0], 2.0, 1e-12, "the biased variance over a batch");
+    requireClose(fresh.unbiasedVariance(2.0, 4), 2.6666666666666665, 1e-12, "the unbiased variance used for the running estimate");
+    FeatureMap[] trained = fresh.normalizeBatch(batch);
+    requireClose(trained[0].atPosition(0, 0), -1.414213562373095, 1e-4, "batch normalization uses the biased variance");
+    requireClose(fresh.runningMeanAt(0), 0.3, 1e-12, "the running mean is updated with the batch mean");
+    requireClose(fresh.runningVarianceAt(0), 1.1666666666666667, 1e-12, "the running variance is updated with the unbiased variance");
+
+    GroupNormalization whole = GroupNormalization.overAllChannels(2, 1e-5);
+    float64[] pair = [1.0, 3.0, 1.0, 3.0];
+    FeatureMap groups = whole.apply(FeatureMap.fromValues(pair, 2, 1, 2));
+    requireClose(groups.atPosition(0, 0), -1.0, 1e-4, "normalization over all channels shares the same mean");
+    requireClose(groups.atPosition(1, 1), 1.0, 1e-4, "normalization over all channels keeps the same variance");
+    GroupNormalization perChannel = GroupNormalization.perChannel(2, 1e-5);
+    FeatureMap separate = perChannel.apply(FeatureMap.fromValues(pair, 2, 1, 2));
+    requireClose(separate.atPosition(0, 0), -1.0, 1e-4, "instance-style normalization uses each channel's own mean and variance");
+}
+
+void activationChecks() {
+    float64[] values = [-1.0, 2.0];
+    FeatureMap map = FeatureMap.fromValues(values, 1, 1, 2);
+
+    FeatureMap relu = Activation.apply(ActivationFunction.Relu, map);
+    requireClose(relu.atPosition(0, 0), 0.0, 1e-12, "rectification of a negative cell");
+    requireClose(relu.atPosition(0, 1), 2.0, 1e-12, "rectification of a positive cell");
+    FeatureMap leaky = Activation.applyWith(ActivationFunction.LeakyRelu, map, 0.1);
+    requireClose(leaky.atPosition(0, 0), -0.1, 1e-12, "a leaky slope on a negative cell");
+    FeatureMap relu6 = Activation.apply(ActivationFunction.Relu6, FeatureMap.fromValues([8.0], 1, 1, 1));
+    requireClose(relu6.atPosition(0, 0), 6.0, 1e-12, "a relu of six clamps at six");
+
+    FeatureMap one = FeatureMap.fromValues([1.0], 1, 1, 1);
+    FeatureMap gelu = Activation.apply(ActivationFunction.Gelu, one);
+    requireClose(gelu.atPosition(0, 0), 0.841344746068543, 1e-11, "the exact Gaussian error-linear unit at one");
+    FeatureMap tanh = Activation.apply(ActivationFunction.Tanh, one);
+    requireClose(tanh.atPosition(0, 0), 0.761594155955765, 1e-11, "the hyperbolic tangent at one");
+    FeatureMap silu = Activation.apply(ActivationFunction.Silu, one);
+    requireClose(silu.atPosition(0, 0), 0.731058578630005, 1e-11, "the sigmoid-weighted linear unit at one");
+    FeatureMap sigmoid = Activation.apply(ActivationFunction.Sigmoid, FeatureMap.fromValues([0.0], 1, 1, 1));
+    requireClose(sigmoid.atPosition(0, 0), 0.5, 1e-12, "a sigmoid of zero");
+}
+
+void interpolationChecks() {
+    FeatureMap map = FeatureMap.fromRows([
+        [1.0, 2.0],
+        [3.0, 4.0]
+    ]);
+
+    Resizing nearest = new Resizing(InterpolationMode.Nearest, false);
+    FeatureMap nearestResult = nearest.resizeTo(map, 4, 4);
+    requireTrue(nearestResult.height() == 4 && nearestResult.width() == 4, "nearest resizing doubles both axes");
+    requireClose(nearestResult.at(0, 0, 0), 1.0, 1e-12, "the first nearest sample");
+    requireClose(nearestResult.at(0, 3, 3), 4.0, 1e-12, "the last nearest sample");
+
+    Resizing bilinear = new Resizing(InterpolationMode.Bilinear, false);
+    FeatureMap bilinearResult = bilinear.resizeTo(map, 3, 3);
+    requireClose(bilinearResult.at(0, 0, 0), 1.0, 1e-12, "the first bilinear sample");
+    requireClose(bilinearResult.at(0, 1, 1), 2.5, 1e-12, "the middle bilinear sample is the mean of four cells");
+
+    FeatureMap[] squares = [];
+    squares.add(FeatureMap.fromRows([
+        [1.0, 2.0, 3.0, 4.0],
+        [5.0, 6.0, 7.0, 8.0],
+        [9.0, 10.0, 11.0, 12.0],
+        [13.0, 14.0, 15.0, 16.0]
+    ]));
+    Resizing area = new Resizing(InterpolationMode.Area, false);
+    FeatureMap areaResult = area.resizeTo(squares[0], 2, 2);
+    requireClose(areaResult.at(0, 0, 0), 3.5, 1e-12, "the first area-resized window");
+    requireClose(areaResult.at(0, 1, 1), 13.5, 1e-12, "the last area-resized window");
+
+    float64[] fourChannels = [1.0, 2.0, 3.0, 4.0];
+    FeatureMap shuffled = new PixelShuffle(2).forward(FeatureMap.fromValues(fourChannels, 4, 1, 1));
+    requireTrue(shuffled.channels() == 1 && shuffled.height() == 2 && shuffled.width() == 2, "pixel shuffle turns channels into a spatial block");
+    requireClose(shuffled.at(0, 0, 0), 1.0, 1e-12, "the first shuffled cell");
+    requireClose(shuffled.at(0, 1, 1), 4.0, 1e-12, "the last shuffled cell");
+    FeatureMap restored = new PixelUnshuffle(2).forward(shuffled);
+    requireClose(restored.atPosition(3, 0), 4.0, 1e-12, "unshuffle reverses the rearrangement");
+}
+
+void boxChecks() {
+    float64[] corners = [1.0, 2.0, 5.0, 8.0];
+    float64[] sizeBox = convertBox(corners, BoxFormat.Corners, BoxFormat.CornerSize);
+    requireClose(sizeBox[0], 1.0, 1e-12, "the x of a corner-size box");
+    requireClose(sizeBox[2], 4.0, 1e-12, "the width of a corner-size box");
+    requireClose(sizeBox[3], 6.0, 1e-12, "the height of a corner-size box");
+    float64[] centerBox = convertBox(corners, BoxFormat.Corners, BoxFormat.CenterSize);
+    requireClose(centerBox[0], 3.0, 1e-12, "the center x of a box");
+    requireClose(centerBox[1], 5.0, 1e-12, "the center y of a box");
+    float64[] roundTrip = convertBox(centerBox, BoxFormat.CenterSize, BoxFormat.Corners);
+    requireClose(roundTrip[3], 8.0, 1e-12, "a box format round trip keeps the bottom edge");
+    requireClose(boxArea(corners, BoxFormat.Corners), 24.0, 1e-12, "the area of a box");
+
+    float64[] clipped = clipBox([-1.0, 0.0, 8.0, 12.0], 6.0, 10.0);
+    requireClose(clipped[0], 0.0, 1e-12, "clipping the left edge");
+    requireClose(clipped[2], 6.0, 1e-12, "clipping the right edge");
+    requireClose(clipped[3], 10.0, 1e-12, "clipping the bottom edge");
+
+    float64[] first = [0.0, 0.0, 10.0, 10.0];
+    float64[] overlapping = [5.0, 5.0, 15.0, 15.0];
+    requireClose(intersectionOverUnion(first, overlapping), 25.0 / 175.0, 1e-12, "the overlap of two corner boxes");
+    float64[] allBoxes = [];
+    allBoxes.add(0.0); allBoxes.add(0.0); allBoxes.add(10.0); allBoxes.add(10.0);
+    allBoxes.add(20.0); allBoxes.add(20.0); allBoxes.add(30.0); allBoxes.add(30.0);
+    Matrix overlaps = pairwiseIntersectionOverUnion(allBoxes, allBoxes);
+    requireTrue(overlaps.rows() == 2 && overlaps.columns() == 2, "the pairwise overlap matrix has one row per box");
+    requireClose(overlaps.at(0, 0), 1.0, 1e-12, "a box overlaps itself completely");
+    requireClose(overlaps.at(0, 1), 0.0, 1e-12, "separated boxes do not overlap");
+
+    int[] classes = [0, 1];
+    float64[] shifted = offsetBoxesByClass(allBoxes, classes);
+    requireTrue(shifted[0] == 0.0 && shifted[4] > 30.0, "a class offset moves the second box clear of the first");
+
+    float64[] small = [-2.0, 0.0, 1.0, 1.0];
+    float64[] kept = removeSmallBoxes(small, 2.0);
+    requireTrue(kept.length == 0, "a narrow box is removed");
+}
+
+void suppressionChecks() {
+    float64[] boxes = [];
+    boxes.add(0.0); boxes.add(0.0); boxes.add(10.0); boxes.add(10.0);
+    boxes.add(1.0); boxes.add(1.0); boxes.add(9.0); boxes.add(9.0);
+    boxes.add(20.0); boxes.add(20.0); boxes.add(30.0); boxes.add(30.0);
+    float64[] scores = [0.9, 0.8, 0.7];
+
+    int[] kept = nonMaximumSuppression(boxes, scores, 0.5);
+    requireTrue(kept.length == 2, "the overlapping box is suppressed");
+    requireTrue(kept[0] == 0 && kept[1] == 2, "the highest scoring box and the separate box are kept");
+    int[] allKept = nonMaximumSuppression(boxes, scores, 0.7);
+    requireTrue(allKept.length == 3, "a threshold above the overlap keeps every box");
+
+    float64[] tieBoxes = [];
+    tieBoxes.add(0.0); tieBoxes.add(0.0); tieBoxes.add(10.0); tieBoxes.add(10.0);
+    tieBoxes.add(1.0); tieBoxes.add(1.0); tieBoxes.add(9.0); tieBoxes.add(9.0);
+    int[] tieKept = nonMaximumSuppression(tieBoxes, [0.5, 0.5], 0.5);
+    requireTrue(tieKept.length == 1 && tieKept[0] == 0, "equal scores keep the earlier of two overlapping boxes");
+
+    int[] classes = [0, 1, 0];
+    int[] classKept = suppressByClass(boxes, scores, classes, 0.5);
+    requireTrue(classKept.length == 3, "boxes of different classes do not suppress each other");
+}
+
+void regionChecks() {
+    float64[] values = [];
+    for (int value = 1; value <= 16; value++) {
+        values.add(float64(value));
+    }
+    FeatureMap map = FeatureMap.fromValues(values, 1, 4, 4);
+    float64[] whole = [0.0, 0.0, 4.0, 4.0];
+
+    RegionAlignment aligned = new RegionAlignment(2, 2, 1.0, 1, false);
+    FeatureMap sampled = aligned.align(map, whole);
+    requireTrue(sampled.channels() == 1 && sampled.height() == 2 && sampled.width() == 2, "the aligned region has the pooled shape");
+    requireClose(sampled.at(0, 0, 0), 6.0, 1e-12, "the first bilinear sample at an integer position");
+    requireClose(sampled.at(0, 1, 1), 16.0, 1e-12, "the last bilinear sample at an integer position");
+
+    RegionAlignment centered = new RegionAlignment(2, 2, 1.0, 1, true);
+    FeatureMap shifted = centered.align(map, whole);
+    requireClose(shifted.at(0, 0, 0), 3.5, 1e-12, "the aligned variant samples between pixel centers");
+
+    float64[] half = [0.0, 0.0, 2.0, 2.0];
+    RegionAlignment doubled = new RegionAlignment(2, 2, 2.0, 1, false);
+    FeatureMap zoomed = doubled.align(map, half);
+    requireClose(zoomed.at(0, 1, 1), 16.0, 1e-12, "a spatial scale of two maps a two-by-two box to the whole grid");
+
+    RegionPooling pooled = new RegionPooling(2, 2, 1.0);
+    FeatureMap maxima = pooled.pool(map, whole);
+    requireClose(maxima.at(0, 0, 0), 6.0, 1e-12, "the maximum of the first pooling bin");
+    requireClose(maxima.at(0, 1, 1), 16.0, 1e-12, "the maximum of the last pooling bin");
+
+    bool refused = false;
+    try {
+        FeatureMap bad = aligned.align(map, [0.0, 0.0, 1.0]);
+    } catch (LengthException e) {
+        refused = true;
+    }
+    requireTrue(refused, "a region box needs four coordinates");
+}
+
+void blockChecks() {
+    float64[] values = [1.0, -2.0, 3.0, -4.0];
+    FeatureMap map = FeatureMap.fromValues(values, 1, 2, 2);
+
+    ConvolutionLayer identityKernel = new ConvolutionLayer(1, 1, 1, 1, Padding.none(), 1, 1, 1, 1, 1, false);
+    identityKernel.setWeight(0, 0, 0, 0, 1.0);
+    ConvolutionUnit plainUnit = ConvolutionUnit.plain(identityKernel);
+    FeatureMap plainResult = plainUnit.forward(map);
+    requireClose(plainResult.atPosition(0, 1), -2.0, 1e-12, "a plain convolution unit keeps its input");
+
+    ConvolutionLayer negatingKernel = new ConvolutionLayer(1, 1, 1, 1, Padding.none(), 1, 1, 1, 1, 1, false);
+    negatingKernel.setWeight(0, 0, 0, 0, -1.0);
+    ConvolutionUnit activatedUnit = ConvolutionUnit.activated(negatingKernel, ActivationFunction.Relu);
+    FeatureMap activatedResult = activatedUnit.forward(map);
+    requireClose(activatedResult.atPosition(0, 0), 0.0, 1e-12, "a negative value is clipped by the unit's activation");
+    requireClose(activatedResult.atPosition(0, 1), 2.0, 1e-12, "a positive value passes the unit's activation");
+
+    ChannelScale scale = new ChannelScale(1);
+    scale.setValue(0, 0.5);
+    FeatureMap scaledMap = scale.apply(map);
+    requireClose(scaledMap.atPosition(0, 2), 1.5, 1e-12, "a channel scale multiplies every position");
+
+    SqueezeExcitation gate = new SqueezeExcitation(2, 2, ActivationFunction.Relu);
+    gate.reduceLayer().setWeight(0, 0, 0, 0, 1.0);
+    gate.reduceLayer().setWeight(1, 1, 0, 0, 1.0);
+    gate.exciteLayer().setWeight(0, 0, 0, 0, 1.0);
+    gate.exciteLayer().setWeight(1, 1, 0, 0, 1.0);
+    float64[] twoChannels = [1.0, 2.0];
+    FeatureMap gated = gate.forward(FeatureMap.fromValues(twoChannels, 2, 1, 1));
+    requireClose(gated.atPosition(0, 0), 1.0 / (1.0 + math.exp(-1.0)), 1e-12, "an identity squeeze gate applies the sigmoid of the first channel's mean");
+    requireClose(gated.atPosition(1, 0), 2.0 / (1.0 + math.exp(-2.0)), 1e-12, "the second channel has its own gate");
+
+    BatchNormalization batch = new BatchNormalization(1);
+    ConvolutionUnit normalizedUnit = ConvolutionUnit.withBatchNormalization(identityKernel, batch, ActivationFunction.Relu);
+    requireTrue(normalizedUnit.batchNormalization() != null, "a convolution unit holds its normalization");
+}
+
+void requireClose(float64 actual, float64 expected, float64 tolerance, string description) {
+    float64 difference = actual - expected;
+    if (difference < 0.0) {
+        difference = -difference;
+    }
+    if (difference > tolerance) {
+        printline("FAIL: " + description + " expected " + expected + " but got " + actual);
+        throw description;
+    }
+}
+
+void requireTrue(bool condition, string description) {
+    if (!condition) {
+        printline("FAIL: " + description);
+        throw description;
+    }
+}

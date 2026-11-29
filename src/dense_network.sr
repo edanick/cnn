@@ -1,0 +1,218 @@
+mod export dense_network;
+
+import * from ndarray;
+
+import * from math;
+
+import * from feature_map;
+import * from padding;
+import * from convolution;
+import * from pooling;
+import * from normalization;
+import * from activation;
+import * from blocks;
+
+import { ArgumentException, LengthException } from exception;
+
+// One layer of a dense block. The inputs are concatenated first, then the
+// bottleneck reduces them and the growth convolution adds new channels. The
+// result is the concatenation of the old and the new channels.
+public class DenseLayer {
+    private prop ConvolutionUnit bottleneck;
+    private prop ConvolutionUnit growth;
+    private prop int growthRate;
+
+    construct(int inputChannels, int growthRate, int bottleneckFactor = 4) {
+        if (growthRate <= 0 || bottleneckFactor <= 0 || inputChannels <= 0) {
+            throw new ArgumentException("a dense layer needs positive channel counts, not " + inputChannels + ", " + growthRate + " and " + bottleneckFactor);
+        }
+        this.growthRate = growthRate;
+        int reduced = bottleneckFactor * growthRate;
+        ConvolutionLayer reduce = new ConvolutionLayer(inputChannels, reduced, 1, 1, Padding.none(), 1, 1, 1, 1, 1, false);
+        ConvolutionLayer expand = new ConvolutionLayer(reduced, growthRate, 3, 3, Padding.symmetric(1, 1, PaddingMode.Zeros), 1, 1, 1, 1, 1, false);
+        this.bottleneck = ConvolutionUnit.withBatchNormalization(reduce, new BatchNormalization(reduced), ActivationFunction.Relu);
+        this.growth = ConvolutionUnit.normalizedOnly(expand, new BatchNormalization(growthRate));
+    }
+
+    public ConvolutionUnit bottleneckUnit() { return this.bottleneck; }
+    public ConvolutionUnit growthUnit() { return this.growth; }
+    public int growthRate() { return this.growthRate; }
+
+    public FeatureMap forward(FeatureMap input) {
+        if (input.channels() <= 0) {
+            throw new ArgumentException("a dense layer needs an input with channels");
+        }
+        FeatureMap reduced = this.bottleneck.forward(input);
+        FeatureMap grown = this.growth.forward(reduced);
+        return FeatureMap.concatenated(input, grown);
+    }
+}
+
+// A dense block stacks layers whose channels accumulate. Its output has the
+// input channels plus one growth rate per layer.
+public class DenseBlock {
+    private prop DenseLayer[] layers;
+    private prop int inputChannels;
+    private prop int growthRate;
+
+    construct(int inputChannels, int layerCount, int growthRate, int bottleneckFactor = 4) {
+        if (layerCount < 0) {
+            throw new ArgumentException("a dense block needs a non-negative layer count, not " + layerCount);
+        }
+        this.inputChannels = inputChannels;
+        this.growthRate = growthRate;
+        this.layers = [];
+        for (int index = 0; index < layerCount; index++) {
+            this.layers.add(new DenseLayer(inputChannels + index * growthRate, growthRate, bottleneckFactor));
+        }
+    }
+
+    public int layerCount() { return this.layers.length; }
+    public int outputChannels() { return this.inputChannels + this.layers.length * this.growthRate; }
+    public DenseLayer layerAt(int index) { return this.layers[index]; }
+
+    public FeatureMap forward(FeatureMap input) {
+        FeatureMap current = input;
+        for (int index = 0; index < this.layers.length; index++) {
+            current = this.layers[index].forward(current);
+        }
+        return current;
+    }
+}
+
+// The transition between dense blocks: a pointwise projection that halves the
+// channels followed by average pooling that halves the grid.
+public class DenseTransition {
+    private prop ConvolutionUnit projection;
+    private prop AveragePooling pooling;
+    private prop int outputChannels;
+
+    construct(int inputChannels, int outputChannels) {
+        if (outputChannels <= 0 || outputChannels > inputChannels) {
+            throw new ArgumentException("a transition needs a positive output width that does not exceed " + inputChannels + ", not " + outputChannels);
+        }
+        ConvolutionLayer pointwise = new ConvolutionLayer(inputChannels, outputChannels, 1, 1, Padding.none(), 1, 1, 1, 1, 1, false);
+        this.projection = ConvolutionUnit.withBatchNormalization(pointwise, new BatchNormalization(outputChannels), ActivationFunction.Relu);
+        this.pooling = new AveragePooling(2, 2, Padding.none(), 2, 2);
+        this.outputChannels = outputChannels;
+    }
+
+    public int outputChannels() { return this.outputChannels; }
+    public ConvolutionUnit projectionUnit() { return this.projection; }
+    public AveragePooling pooling() { return this.pooling; }
+
+    public FeatureMap forward(FeatureMap input) {
+        FeatureMap projected = this.projection.forward(input);
+        if (projected.height() < 2 || projected.width() < 2) {
+            return projected;
+        }
+        return this.pooling.forward(projected);
+    }
+}
+
+// A dense-connectivity image network. The classifier is the numeric core's
+// matrix-vector product with a bias held by this network; a dense layer type
+// from another bundle is not needed for a single affine head.
+public class DenseConnectionNetwork {
+    private prop ConvolutionUnit stem;
+    private prop MaximumPooling initialPooling;
+    private prop DenseBlock[] blocks;
+    private prop DenseTransition[] transitions;
+    private prop BatchNormalization finalNormalization;
+    private prop int featureCount;
+    private prop int classCount;
+    private prop Matrix classifierWeights;
+    private prop float64[] classifierBias;
+
+    construct(int[] blockLayerCounts, int growthRate, int bottleneckFactor, int compression, int classCount) {
+        if (blockLayerCounts.length == 0) {
+            throw new ArgumentException("a dense network needs at least one dense block");
+        }
+        if (growthRate <= 0 || bottleneckFactor <= 0 || classCount <= 0) {
+            throw new ArgumentException("a dense network needs positive growth, bottleneck and class counts");
+        }
+        this.classCount = classCount;
+        ConvolutionLayer stemKernel = new ConvolutionLayer(3, 64, 7, 7, Padding.symmetric(3, 3, PaddingMode.Zeros), 2, 2, 1, 1, 1, false);
+        this.stem = ConvolutionUnit.withBatchNormalization(stemKernel, new BatchNormalization(64), ActivationFunction.Relu);
+        this.initialPooling = new MaximumPooling(3, 3, Padding.symmetric(1, 1, PaddingMode.Zeros), 2, 2);
+        this.blocks = [];
+        this.transitions = [];
+        int channels = 64;
+        for (int index = 0; index < blockLayerCounts.length; index++) {
+            DenseBlock block = new DenseBlock(channels, blockLayerCounts[index], growthRate, bottleneckFactor);
+            this.blocks.add(block);
+            channels = block.outputChannels();
+            if (index < blockLayerCounts.length - 1) {
+                int reduced = channels / compression;
+                if (reduced <= 0) {
+                    reduced = 1;
+                }
+                this.transitions.add(new DenseTransition(channels, reduced));
+                channels = reduced;
+            }
+        }
+        this.finalNormalization = new BatchNormalization(channels);
+        this.featureCount = channels;
+        this.classifierWeights = new Matrix(classCount, channels);
+        this.classifierBias = [];
+        for (int label = 0; label < classCount; label++) {
+            this.classifierBias.add(0.0);
+        }
+    }
+
+    public static DenseConnectionNetwork withCounts(int[] blockLayerCounts, int growthRate, int classCount) {
+        return new DenseConnectionNetwork(blockLayerCounts, growthRate, 4, 2, classCount);
+    }
+
+    public ConvolutionUnit stemUnit() { return this.stem; }
+    public int blockCount() { return this.blocks.length; }
+    public DenseBlock blockAt(int index) { return this.blocks[index]; }
+    public DenseTransition transitionAt(int index) { return this.transitions[index]; }
+    public BatchNormalization finalNormalization() { return this.finalNormalization; }
+    public int featureCount() { return this.featureCount; }
+    public int classCount() { return this.classCount; }
+
+    public float64 classifierWeight(int label, int feature) {
+        return this.classifierWeights.at(label, feature);
+    }
+
+    public void setClassifierWeight(int label, int feature, float64 value) {
+        this.classifierWeights.set(label, feature, value);
+    }
+
+    public float64 classifierBiasAt(int label) {
+        return this.classifierBias[label];
+    }
+
+    public void setClassifierBias(int label, float64 value) {
+        this.classifierBias[label] = value;
+    }
+
+    // The pooled channel vector before the classifier.
+    public float64[] features(FeatureMap input) {
+        FeatureMap current = this.stem.forward(input);
+        current = this.initialPooling.forward(current);
+        for (int index = 0; index < this.blocks.length; index++) {
+            current = this.blocks[index].forward(current);
+            if (index < this.transitions.length) {
+                current = this.transitions[index].forward(current);
+            }
+        }
+        current = this.finalNormalization.apply(current);
+        FeatureMap pooled = AdaptiveAveragePooling.global().forward(current);
+        return pooled.values();
+    }
+
+    public float64[] forward(FeatureMap input) {
+        float64[] pooled = this.features(input);
+        float64[] logits = this.classifierWeights.multiplyVector(pooled);
+        for (int label = 0; label < this.classCount; label++) {
+            logits[label] += this.classifierBias[label];
+        }
+        return logits;
+    }
+
+    public float64[] probabilities(FeatureMap input) {
+        return softmax(this.forward(input));
+    }
+}

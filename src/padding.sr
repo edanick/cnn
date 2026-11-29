@@ -1,0 +1,127 @@
+mod export padding;
+
+import * from feature_map;
+
+import { ArgumentException } from exception;
+
+// The ways a convolution or a pooling window sees values outside the map.
+enum PaddingMode {
+    Zeros,
+    Reflect,
+    Replicate,
+    Circular
+}
+
+// A padding on the four sides of a spatial grid. The amount on a side is
+// applied before the operation; the inverse mapping is not stored here.
+public class Padding {
+    private prop int left;
+    private prop int right;
+    private prop int top;
+    private prop int bottom;
+    private prop PaddingMode mode;
+
+    construct(int left, int right, int top, int bottom, PaddingMode mode) {
+        if (left < 0 || right < 0 || top < 0 || bottom < 0) {
+            throw new ArgumentException("a padding needs non-negative sides: " + left + ", " + right + ", " + top + ", " + bottom);
+        }
+        this.left = left;
+        this.right = right;
+        this.top = top;
+        this.bottom = bottom;
+        this.mode = mode;
+    }
+
+    public static Padding none() {
+        return new Padding(0, 0, 0, 0, PaddingMode.Zeros);
+    }
+
+    public static Padding uniform(int amount, PaddingMode mode) {
+        return new Padding(amount, amount, amount, amount, mode);
+    }
+
+    public static Padding symmetric(int horizontal, int vertical, PaddingMode mode) {
+        return new Padding(horizontal, horizontal, vertical, vertical, mode);
+    }
+
+    // The padding that keeps the number of windows of a convolution equal to
+    // the number of input positions divided by the stride, rounded up. The
+    // extra value, when the total is odd, goes to the right and the bottom.
+    //
+    // The reference rule uses dilation * (kernel - 1), without the stride: this
+    // is the padding stored by a layer configured for same padding.
+    public static Padding forSameWindows(int inputHeight, int inputWidth, int kernelHeight, int kernelWidth, int dilationHeight, int dilationWidth) {
+        int totalVertical = dilationHeight * (kernelHeight - 1);
+        int totalHorizontal = dilationWidth * (kernelWidth - 1);
+        int paddedTop = totalVertical / 2;
+        int paddedLeft = totalHorizontal / 2;
+        return new Padding(paddedLeft, totalHorizontal - paddedLeft, paddedTop, totalVertical - paddedTop, PaddingMode.Zeros);
+    }
+
+    public int left() { return this.left; }
+    public int right() { return this.right; }
+    public int top() { return this.top; }
+    public int bottom() { return this.bottom; }
+    public PaddingMode mode() { return this.mode; }
+    public int horizontalTotal() { return this.left + this.right; }
+    public int verticalTotal() { return this.top + this.bottom; }
+
+    // Pads every channel of a map. A padded cell reads the mapped input cell,
+    // or zero when the mode is Zeros and the mapped cell lies outside.
+    public FeatureMap applyTo(FeatureMap map) {
+        int resultHeight = map.height() + this.top + this.bottom;
+        int resultWidth = map.width() + this.left + this.right;
+        if ((map.height() == 0 && this.verticalTotal() > 0) || (map.width() == 0 && this.horizontalTotal() > 0)) {
+            throw new ArgumentException("cannot pad an empty spatial grid");
+        }
+        if (this.mode == PaddingMode.Reflect) {
+            if (this.top >= map.height() || this.bottom >= map.height() || this.left >= map.width() || this.right >= map.width()) {
+                throw new ArgumentException("reflective padding needs less than the size of the grid on every side");
+            }
+        }
+        if (this.mode == PaddingMode.Circular) {
+            if (this.top > map.height() || this.bottom > map.height() || this.left > map.width() || this.right > map.width()) {
+                throw new ArgumentException("circular padding needs at most the size of the grid on every side");
+            }
+        }
+        FeatureMap result = new FeatureMap(map.channels(), resultHeight, resultWidth);
+        for (int channel = 0; channel < map.channels(); channel++) {
+            for (int row = 0; row < resultHeight; row++) {
+                int sourceRow = this.sourceIndex(row - this.top, map.height(), this.mode);
+                bool rowInside = sourceRow >= 0 && sourceRow < map.height();
+                for (int column = 0; column < resultWidth; column++) {
+                    int sourceColumn = this.sourceIndex(column - this.left, map.width(), this.mode);
+                    bool inside = rowInside && sourceColumn >= 0 && sourceColumn < map.width();
+                    if (inside) {
+                        result.planes().set(channel, row * resultWidth + column, map.planes().at(channel, sourceRow * map.width() + sourceColumn));
+                    } else {
+                        result.planes().set(channel, row * resultWidth + column, 0.0);
+                    }
+                }
+            }
+        }
+        return result;
+    }
+
+    // Maps an unpadded coordinate to a coordinate of the original grid.
+    // Reflect mirrors without repeating the edge, replicate clamps, and
+    // circular wraps. Zeros answers an out-of-range value deliberately.
+    private int sourceIndex(int coordinate, int size, PaddingMode kind) {
+        if (kind == PaddingMode.Replicate) {
+            if (coordinate < 0) { return 0; }
+            if (coordinate >= size) { return size - 1; }
+            return coordinate;
+        }
+        if (kind == PaddingMode.Circular) {
+            int wrapped = coordinate % size;
+            if (wrapped < 0) { wrapped += size; }
+            return wrapped;
+        }
+        if (kind == PaddingMode.Reflect) {
+            if (coordinate < 0) { return -coordinate; }
+            if (coordinate >= size) { return 2 * size - 2 - coordinate; }
+            return coordinate;
+        }
+        return coordinate;
+    }
+}

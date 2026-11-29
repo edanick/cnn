@@ -1,0 +1,249 @@
+mod export feature_map;
+
+import * from ndarray;
+
+import { ArgumentException, IndexOutOfRangeException, LengthException } from exception;
+
+// A feature map is a stack of channels over a two-dimensional grid. The dense
+// matrix of the numeric core holds the values: one row per channel, one column
+// per spatial position, with the position written as row * width + column.
+// The map adds the spatial shape to that storage; it does not add a second
+// buffer or a second arithmetic implementation.
+//
+// A single map is one sample. A batch is an array of maps. The callers of this
+// library own the batching, as they own the parameters of the layers.
+public class FeatureMap {
+    private prop Matrix planes;
+    private prop int height;
+    private prop int width;
+
+    construct(int channelCount, int height, int width) {
+        if (channelCount < 0 || height < 0 || width < 0) {
+            throw new ArgumentException("a feature map needs non-negative dimensions: " + channelCount + " channels, " + height + " by " + width);
+        }
+        this.planes = new Matrix(channelCount, height * width);
+        this.height = height;
+        this.width = width;
+    }
+
+    // A map filled with one value, useful for weights checks and for filters
+    // whose kernel is constant.
+    public static FeatureMap filled(int channelCount, int height, int width, float64 value) {
+        FeatureMap result = new FeatureMap(channelCount, height, width);
+        for (int channel = 0; channel < channelCount; channel++) {
+            for (int position = 0; position < height * width; position++) {
+                result.planes.set(channel, position, value);
+            }
+        }
+        return result;
+    }
+
+    // Wraps a dense matrix whose rows are channels and whose columns are
+    // spatial positions. The matrix is shared with the caller, exactly as a
+    // layer shares the weight matrix it was given.
+    public static FeatureMap fromPlanes(Matrix planes, int height, int width) {
+        if (height < 0 || width < 0) {
+            throw new ArgumentException("a feature map needs non-negative dimensions: " + height + " by " + width);
+        }
+        if (planes.columns() != height * width) {
+            throw new LengthException("the columns of the planes and the spatial grid: " + planes.columns() + " and " + height * width + " positions");
+        }
+        FeatureMap result = new FeatureMap(planes.rows(), height, width);
+        result.planes = planes;
+        return result;
+    }
+
+    // Copies a flat channel-major array into a new map.
+    public static FeatureMap fromValues(float64[] values, int channelCount, int height, int width) {
+        if (values.length != channelCount * height * width) {
+            throw new LengthException("the values and the feature map shape: " + values.length + " values for " + channelCount + " channels of " + height * width + " positions");
+        }
+        FeatureMap result = new FeatureMap(channelCount, height, width);
+        for (int index = 0; index < values.length; index++) {
+            result.planes.set(index / (height * width), index % (height * width), values[index]);
+        }
+        return result;
+    }
+
+    // Builds a single channel from rows, for small hand-written examples.
+    public static FeatureMap fromRows(float64[][] rows) {
+        int height = rows.length;
+        int width = 0;
+        if (height > 0) {
+            width = rows[0].length;
+        }
+        FeatureMap result = new FeatureMap(1, height, width);
+        for (int row = 0; row < height; row++) {
+            if (rows[row].length != width) {
+                throw new LengthException("the rows of a feature map: row " + row + " holds " + rows[row].length + " values, the first row holds " + width);
+            }
+            for (int column = 0; column < width; column++) {
+                result.planes.set(0, row * width + column, rows[row][column]);
+            }
+        }
+        return result;
+    }
+
+    // Concatenates two maps along the channel axis. The spatial grids must
+    // agree; the values are copied.
+    public static FeatureMap concatenated(FeatureMap first, FeatureMap second) {
+        requireSameGrid(first, second);
+        FeatureMap result = new FeatureMap(first.channels() + second.channels(), first.height(), first.width());
+        for (int channel = 0; channel < first.channels(); channel++) {
+            for (int position = 0; position < first.positionCount(); position++) {
+                result.planes.set(channel, position, first.planes.at(channel, position));
+            }
+        }
+        for (int channel = 0; channel < second.channels(); channel++) {
+            for (int position = 0; position < second.positionCount(); position++) {
+                result.planes.set(first.channels() + channel, position, second.planes.at(channel, position));
+            }
+        }
+        return result;
+    }
+
+    public int channels() {
+        return this.planes.rows();
+    }
+
+    public int height() {
+        return this.height;
+    }
+
+    public int width() {
+        return this.width;
+    }
+
+    public int positionCount() {
+        return this.height * this.width;
+    }
+
+    // The underlying dense matrix, shared with the caller. Its rows are
+    // channels and its columns are spatial positions.
+    public Matrix planes() {
+        return this.planes;
+    }
+
+    public bool hasSameShape(FeatureMap other) {
+        return this.channels() == other.channels() && this.height == other.height && this.width == other.width;
+    }
+
+    public float64 at(int channel, int row, int column) {
+        requirePosition(this, channel, row, column);
+        return this.planes.at(channel, row * this.width + column);
+    }
+
+    public void set(int channel, int row, int column, float64 value) {
+        requirePosition(this, channel, row, column);
+        this.planes.set(channel, row * this.width + column, value);
+    }
+
+    public float64 atPosition(int channel, int position) {
+        if (channel < 0 || channel >= this.channels() || position < 0 || position >= this.positionCount()) {
+            throw new IndexOutOfRangeException("the channel " + channel + " and the position " + position + " of a map with " + this.channels() + " channels and " + this.positionCount() + " positions");
+        }
+        return this.planes.at(channel, position);
+    }
+
+    public void setPosition(int channel, int position, float64 value) {
+        if (channel < 0 || channel >= this.channels() || position < 0 || position >= this.positionCount()) {
+            throw new IndexOutOfRangeException("the channel " + channel + " and the position " + position + " of a map with " + this.channels() + " channels and " + this.positionCount() + " positions");
+        }
+        this.planes.set(channel, position, value);
+    }
+
+    // A copy of one channel in row-major spatial order.
+    public float64[] channelValues(int channel) {
+        if (channel < 0 || channel >= this.channels()) {
+            throw new IndexOutOfRangeException("the channel " + channel + " of a map with " + this.channels() + " channels");
+        }
+        return this.planes.rowValues(channel);
+    }
+
+    public void setChannelValues(int channel, float64[] values) {
+        if (channel < 0 || channel >= this.channels()) {
+            throw new IndexOutOfRangeException("the channel " + channel + " of a map with " + this.channels() + " channels");
+        }
+        if (values.length != this.positionCount()) {
+            throw new LengthException("the channel values and the spatial grid: " + values.length + " and " + this.positionCount() + " positions");
+        }
+        for (int position = 0; position < values.length; position++) {
+            this.planes.set(channel, position, values[position]);
+        }
+    }
+
+    // A flat copy in channel-major order: channel, then row, then column.
+    public float64[] values() {
+        float64[] result = [];
+        for (int channel = 0; channel < this.channels(); channel++) {
+            for (int position = 0; position < this.positionCount(); position++) {
+                result.add(this.planes.at(channel, position));
+            }
+        }
+        return result;
+    }
+
+    public FeatureMap added(FeatureMap other) {
+        requireSameGrid(this, other);
+        FeatureMap result = new FeatureMap(this.channels(), this.height, this.width);
+        for (int channel = 0; channel < this.channels(); channel++) {
+            for (int position = 0; position < this.positionCount(); position++) {
+                result.planes.set(channel, position, this.planes.at(channel, position) + other.planes.at(channel, position));
+            }
+        }
+        return result;
+    }
+
+    public FeatureMap scaled(float64 factor) {
+        FeatureMap result = new FeatureMap(this.channels(), this.height, this.width);
+        for (int channel = 0; channel < this.channels(); channel++) {
+            for (int position = 0; position < this.positionCount(); position++) {
+                result.planes.set(channel, position, this.planes.at(channel, position) * factor);
+            }
+        }
+        return result;
+    }
+
+    // A range of channels, copied. Used by dense connections and by branches
+    // that keep part of the input beside their own output.
+    public FeatureMap channelSlice(int firstChannel, int channelCount) {
+        if (firstChannel < 0 || channelCount < 0 || firstChannel + channelCount > this.channels()) {
+            throw new ArgumentException("the channel range " + firstChannel + " with " + channelCount + " channels of a map with " + this.channels() + " channels");
+        }
+        FeatureMap result = new FeatureMap(channelCount, this.height, this.width);
+        for (int channel = 0; channel < channelCount; channel++) {
+            for (int position = 0; position < this.positionCount(); position++) {
+                result.planes.set(channel, position, this.planes.at(firstChannel + channel, position));
+            }
+        }
+        return result;
+    }
+
+    // A spatial crop, copied.
+    public FeatureMap cropped(int top, int left, int cropHeight, int cropWidth) {
+        if (top < 0 || left < 0 || cropHeight < 0 || cropWidth < 0 || top + cropHeight > this.height || left + cropWidth > this.width) {
+            throw new ArgumentException("the crop " + top + "," + left + " of " + cropHeight + " by " + cropWidth + " of a map with " + this.height + " by " + this.width + " positions");
+        }
+        FeatureMap result = new FeatureMap(this.channels(), cropHeight, cropWidth);
+        for (int channel = 0; channel < this.channels(); channel++) {
+            for (int row = 0; row < cropHeight; row++) {
+                for (int column = 0; column < cropWidth; column++) {
+                    result.planes.set(channel, row * cropWidth + column, this.planes.at(channel, (top + row) * this.width + left + column));
+                }
+            }
+        }
+        return result;
+    }
+}
+
+private void requireSameGrid(FeatureMap first, FeatureMap second) {
+    if (first.height() != second.height() || first.width() != second.width()) {
+        throw new LengthException("the spatial grids of two feature maps: " + first.height() + " by " + first.width + " and " + second.height() + " by " + second.width);
+    }
+}
+
+private void requirePosition(FeatureMap map, int channel, int row, int column) {
+    if (channel < 0 || channel >= map.channels() || row < 0 || row >= map.height() || column < 0 || column >= map.width()) {
+        throw new IndexOutOfRangeException("the position " + row + "," + column + " of channel " + channel + " of a map with " + map.channels() + " channels of " + map.height() + " by " + map.width);
+    }
+}

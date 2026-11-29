@@ -1,0 +1,426 @@
+mod export convolution;
+
+import * from ndarray;
+import * from feature_map;
+import * from padding;
+
+import { ArgumentException, LengthException } from exception;
+
+// A two-dimensional convolution of a stack of channels. The operation is the
+// cross-correlation used by image networks: the kernel is not flipped, and a
+// kernel cell at (kernelRow, kernelColumn) multiplies the input cell reached
+// by outRow * stride + kernelRow * dilation - padding.
+//
+// The arithmetic is the matrix product of the numeric core. Every window of
+// every input channel is written into a matrix of columns, the kernel weights
+// form a matrix of rows, and the product is the output. There is no second
+// matrix multiplication in this bundle.
+//
+// Weights are held in one flat array, in the order [output channel][input
+// channel within its group][kernel row][kernel column]. The caller sets them;
+// the seeded factory draws them from the caller's random source with the
+// caller's scale, because the initialization rule belongs to a shared layer
+// foundation that does not exist yet.
+public class ConvolutionLayer {
+    private prop int inputChannels;
+    private prop int outputChannels;
+    private prop int kernelHeight;
+    private prop int kernelWidth;
+    private prop int strideHeight;
+    private prop int strideWidth;
+    private prop int dilationHeight;
+    private prop int dilationWidth;
+    private prop int groups;
+    private prop Padding padding;
+    private prop bool usesBias;
+    private prop float64[] weights;
+    private prop float64[] bias;
+
+    construct(int inputChannels, int outputChannels, int kernelHeight, int kernelWidth, Padding padding, int strideHeight = 1, int strideWidth = 1, int dilationHeight = 1, int dilationWidth = 1, int groups = 1, bool usesBias = true) {
+        requirePositive(inputChannels, "input channels");
+        requirePositive(outputChannels, "output channels");
+        requirePositive(kernelHeight, "kernel height");
+        requirePositive(kernelWidth, "kernel width");
+        requirePositive(strideHeight, "vertical stride");
+        requirePositive(strideWidth, "horizontal stride");
+        requirePositive(dilationHeight, "vertical dilation");
+        requirePositive(dilationWidth, "horizontal dilation");
+        requirePositive(groups, "groups");
+        if (inputChannels % groups != 0 || outputChannels % groups != 0) {
+            throw new ArgumentException("the channel counts " + inputChannels + " and " + outputChannels + " must both be divisible by the group count " + groups);
+        }
+        if (padding == null) {
+            throw new ArgumentException("a convolution needs a padding; use Padding.none() for no padding");
+        }
+        this.inputChannels = inputChannels;
+        this.outputChannels = outputChannels;
+        this.kernelHeight = kernelHeight;
+        this.kernelWidth = kernelWidth;
+        this.strideHeight = strideHeight;
+        this.strideWidth = strideWidth;
+        this.dilationHeight = dilationHeight;
+        this.dilationWidth = dilationWidth;
+        this.groups = groups;
+        this.padding = padding;
+        this.usesBias = usesBias;
+        this.weights = new float64[outputChannels * (inputChannels / groups) * kernelHeight * kernelWidth];
+        this.bias = new float64[outputChannels];
+    }
+
+    public static ConvolutionLayer seeded(int inputChannels, int outputChannels, int kernelHeight, int kernelWidth, Padding padding, RandomSource random, float64 spread, int strideHeight = 1, int strideWidth = 1, int dilationHeight = 1, int dilationWidth = 1, int groups = 1, bool usesBias = true) {
+        ConvolutionLayer layer = new ConvolutionLayer(inputChannels, outputChannels, kernelHeight, kernelWidth, padding, strideHeight, strideWidth, dilationHeight, dilationWidth, groups, usesBias);
+        for (int index = 0; index < layer.weights.length; index++) {
+            layer.weights[index] = random.nextGaussian() * spread;
+        }
+        return layer;
+    }
+
+    public int inputChannels() { return this.inputChannels; }
+    public int outputChannels() { return this.outputChannels; }
+    public int kernelHeight() { return this.kernelHeight; }
+    public int kernelWidth() { return this.kernelWidth; }
+    public int strideHeight() { return this.strideHeight; }
+    public int strideWidth() { return this.strideWidth; }
+    public int dilationHeight() { return this.dilationHeight; }
+    public int dilationWidth() { return this.dilationWidth; }
+    public int groups() { return this.groups; }
+    public Padding padding() { return this.padding; }
+    public bool usesBias() { return this.usesBias; }
+
+    // The number of input values one output channel multiplies.
+    public int fanIn() {
+        return (this.inputChannels / this.groups) * this.kernelHeight * this.kernelWidth;
+    }
+
+    // The number of output values one input value contributes to. As in the
+    // shared initialization rule, the group count does not reduce this count.
+    public int fanOut() {
+        return this.outputChannels * this.kernelHeight * this.kernelWidth;
+    }
+
+    public int weightCount() {
+        return this.weights.length;
+    }
+
+    public float64 weight(int outputChannel, int inputChannel, int kernelRow, int kernelColumn) {
+        int index = this.weightIndex(outputChannel, inputChannel, kernelRow, kernelColumn);
+        return this.weights[index];
+    }
+
+    public void setWeight(int outputChannel, int inputChannel, int kernelRow, int kernelColumn, float64 value) {
+        int index = this.weightIndex(outputChannel, inputChannel, kernelRow, kernelColumn);
+        this.weights[index] = value;
+    }
+
+    public float64[] weights() {
+        float64[] copy = [];
+        for (int index = 0; index < this.weights.length; index++) {
+            copy.add(this.weights[index]);
+        }
+        return copy;
+    }
+
+    public void setWeights(float64[] values) {
+        if (values.length != this.weights.length) {
+            throw new LengthException("the weights and the kernel of the layer: " + values.length + " and " + this.weights.length + " values");
+        }
+        for (int index = 0; index < values.length; index++) {
+            this.weights[index] = values[index];
+        }
+    }
+
+    public float64 biasAt(int outputChannel) {
+        if (outputChannel < 0 || outputChannel >= this.outputChannels) {
+            throw new ArgumentException("the output channel " + outputChannel + " of a layer with " + this.outputChannels + " output channels");
+        }
+        return this.bias[outputChannel];
+    }
+
+    public void setBias(int outputChannel, float64 value) {
+        if (outputChannel < 0 || outputChannel >= this.outputChannels) {
+            throw new ArgumentException("the output channel " + outputChannel + " of a layer with " + this.outputChannels + " output channels");
+        }
+        this.bias[outputChannel] = value;
+    }
+
+    public float64[] biases() {
+        float64[] copy = [];
+        for (int index = 0; index < this.bias.length; index++) {
+            copy.add(this.bias[index]);
+        }
+        return copy;
+    }
+
+    public void setBiases(float64[] values) {
+        if (values.length != this.bias.length) {
+            throw new LengthException("the biases and the output channels: " + values.length + " and " + this.bias.length + " values");
+        }
+        for (int index = 0; index < values.length; index++) {
+            this.bias[index] = values[index];
+        }
+    }
+
+    // The number of windows along each axis. A kernel larger than the padded
+    // input is refused rather than read outside the buffer.
+    public int outputHeight(int inputHeight) {
+        return this.windowCount(inputHeight, this.padding.verticalTotal(), this.kernelHeight, this.dilationHeight, this.strideHeight);
+    }
+
+    public int outputWidth(int inputWidth) {
+        return this.windowCount(inputWidth, this.padding.horizontalTotal(), this.kernelWidth, this.dilationWidth, this.strideWidth);
+    }
+
+    public FeatureMap forward(FeatureMap input) {
+        if (input.channels() != this.inputChannels) {
+            throw new LengthException("the input channels and the layer: " + input.channels() + " and " + this.inputChannels + " channels");
+        }
+        int outHeight = this.outputHeight(input.height());
+        int outWidth = this.outputWidth(input.width());
+        int positions = outHeight * outWidth;
+        int inputPerGroup = this.inputChannels / this.groups;
+        int outputPerGroup = this.outputChannels / this.groups;
+        int innerCount = inputPerGroup * this.kernelHeight * this.kernelWidth;
+        FeatureMap result = new FeatureMap(this.outputChannels, outHeight, outWidth);
+        Matrix columns = new Matrix(innerCount, positions);
+
+        for (int group = 0; group < this.groups; group++) {
+            // Build the window columns of this group's input channels.
+            for (int channelInGroup = 0; channelInGroup < inputPerGroup; channelInGroup++) {
+                int channel = group * inputPerGroup + channelInGroup;
+                for (int kernelRow = 0; kernelRow < this.kernelHeight; kernelRow++) {
+                    for (int kernelColumn = 0; kernelColumn < this.kernelWidth; kernelColumn++) {
+                        int inner = (channelInGroup * this.kernelHeight + kernelRow) * this.kernelWidth + kernelColumn;
+                        for (int outRow = 0; outRow < outHeight; outRow++) {
+                            int inputRow = outRow * this.strideHeight - this.padding.top() + kernelRow * this.dilationHeight;
+                            bool rowInside = inputRow >= 0 && inputRow < input.height();
+                            for (int outColumn = 0; outColumn < outWidth; outColumn++) {
+                                int inputColumn = outColumn * this.strideWidth - this.padding.left() + kernelColumn * this.dilationWidth;
+                                float64 value = 0.0;
+                                if (rowInside && inputColumn >= 0 && inputColumn < input.width()) {
+                                    value = input.planes().at(channel, inputRow * input.width() + inputColumn);
+                                }
+                                columns.set(inner, outRow * outWidth + outColumn, value);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // The rows of the product are the output channels of this group.
+            Matrix kernel = new Matrix(outputPerGroup, innerCount);
+            for (int outputInGroup = 0; outputInGroup < outputPerGroup; outputInGroup++) {
+                int outputChannel = group * outputPerGroup + outputInGroup;
+                for (int inner = 0; inner < innerCount; inner++) {
+                    kernel.set(outputInGroup, inner, this.weights[outputChannel * innerCount + inner]);
+                }
+            }
+            Matrix product = kernel.multiply(columns);
+            for (int outputInGroup = 0; outputInGroup < outputPerGroup; outputInGroup++) {
+                int outputChannel = group * outputPerGroup + outputInGroup;
+                float64 added = this.usesBias ? this.bias[outputChannel] : 0.0;
+                for (int position = 0; position < positions; position++) {
+                    result.planes().set(outputChannel, position, product.at(outputInGroup, position) + added);
+                }
+            }
+        }
+        return result;
+    }
+
+    private int weightIndex(int outputChannel, int inputChannel, int kernelRow, int kernelColumn) {
+        if (outputChannel < 0 || outputChannel >= this.outputChannels || inputChannel < 0 || inputChannel >= this.inputChannels / this.groups || kernelRow < 0 || kernelRow >= this.kernelHeight || kernelColumn < 0 || kernelColumn >= this.kernelWidth) {
+            throw new ArgumentException("a weight at " + outputChannel + "," + inputChannel + "," + kernelRow + "," + kernelColumn + " of a layer with " + this.outputChannels + " output channels and " + this.inputChannels / this.groups + " input channels per group");
+        }
+        return (outputChannel * (this.inputChannels / this.groups) + inputChannel) * this.kernelHeight * this.kernelWidth + kernelRow * this.kernelWidth + kernelColumn;
+    }
+
+    private int windowCount(int inputSize, int padTotal, int kernelSize, int dilation, int stride) {
+        int padded = inputSize + padTotal - dilation * (kernelSize - 1) - 1;
+        if (padded < 0) {
+            throw new ArgumentException("a kernel of " + kernelSize + " with dilation " + dilation + " does not fit an input of " + inputSize + " with " + padTotal + " padding positions");
+        }
+        return padded / stride + 1;
+    }
+}
+
+private void requirePositive(int value, string description) {
+    if (value <= 0) {
+        throw new ArgumentException("a convolution needs a positive " + description + ", but got " + value);
+    }
+}
+
+// The transposed convolution spreads each input value over a window of output
+// positions. It is the scatter counterpart of the gather performed by the
+// matrix of columns in a forward convolution, and it is written as a direct
+// scatter because overlapping windows must accumulate into one cell.
+//
+// Weights are held in the order [input channel][output channel within its
+// group][kernel row][kernel column].
+public class TransposedConvolutionLayer {
+    private prop int inputChannels;
+    private prop int outputChannels;
+    private prop int kernelHeight;
+    private prop int kernelWidth;
+    private prop int strideHeight;
+    private prop int strideWidth;
+    private prop Padding padding;
+    private prop int dilationHeight;
+    private prop int dilationWidth;
+    private prop int groups;
+    private prop bool usesBias;
+    private prop float64[] weights;
+    private prop float64[] bias;
+
+    construct(int inputChannels, int outputChannels, int kernelHeight, int kernelWidth, Padding padding, int strideHeight = 1, int strideWidth = 1, int dilationHeight = 1, int dilationWidth = 1, int groups = 1, bool usesBias = true) {
+        requirePositive(inputChannels, "input channels");
+        requirePositive(outputChannels, "output channels");
+        requirePositive(kernelHeight, "kernel height");
+        requirePositive(kernelWidth, "kernel width");
+        requirePositive(strideHeight, "vertical stride");
+        requirePositive(strideWidth, "horizontal stride");
+        requirePositive(dilationHeight, "vertical dilation");
+        requirePositive(dilationWidth, "horizontal dilation");
+        requirePositive(groups, "groups");
+        if (inputChannels % groups != 0 || outputChannels % groups != 0) {
+            throw new ArgumentException("the channel counts " + inputChannels + " and " + outputChannels + " must both be divisible by the group count " + groups);
+        }
+        if (padding == null) {
+            throw new ArgumentException("a transposed convolution needs a padding; use Padding.none() for no padding");
+        }
+        this.inputChannels = inputChannels;
+        this.outputChannels = outputChannels;
+        this.kernelHeight = kernelHeight;
+        this.kernelWidth = kernelWidth;
+        this.strideHeight = strideHeight;
+        this.strideWidth = strideWidth;
+        this.padding = padding;
+        this.dilationHeight = dilationHeight;
+        this.dilationWidth = dilationWidth;
+        this.groups = groups;
+        this.usesBias = usesBias;
+        this.weights = new float64[inputChannels * (outputChannels / groups) * kernelHeight * kernelWidth];
+        this.bias = new float64[outputChannels];
+    }
+
+    public int inputChannels() { return this.inputChannels; }
+    public int outputChannels() { return this.outputChannels; }
+    public int kernelHeight() { return this.kernelHeight; }
+    public int kernelWidth() { return this.kernelWidth; }
+    public int strideHeight() { return this.strideHeight; }
+    public int strideWidth() { return this.strideWidth; }
+    public int groups() { return this.groups; }
+    public bool usesBias() { return this.usesBias; }
+
+    public int weightCount() { return this.weights.length; }
+
+    public float64 weight(int inputChannel, int outputChannel, int kernelRow, int kernelColumn) {
+        int index = this.weightIndex(inputChannel, outputChannel, kernelRow, kernelColumn);
+        return this.weights[index];
+    }
+
+    public void setWeight(int inputChannel, int outputChannel, int kernelRow, int kernelColumn, float64 value) {
+        int index = this.weightIndex(inputChannel, outputChannel, kernelRow, kernelColumn);
+        this.weights[index] = value;
+    }
+
+    public float64[] weights() {
+        float64[] copy = [];
+        for (int index = 0; index < this.weights.length; index++) {
+            copy.add(this.weights[index]);
+        }
+        return copy;
+    }
+
+    public void setWeights(float64[] values) {
+        if (values.length != this.weights.length) {
+            throw new LengthException("the weights and the kernel of the layer: " + values.length + " and " + this.weights.length + " values");
+        }
+        for (int index = 0; index < values.length; index++) {
+            this.weights[index] = values[index];
+        }
+    }
+
+    public float64 biasAt(int outputChannel) {
+        if (outputChannel < 0 || outputChannel >= this.outputChannels) {
+            throw new ArgumentException("the output channel " + outputChannel + " of a layer with " + this.outputChannels + " output channels");
+        }
+        return this.bias[outputChannel];
+    }
+
+    public void setBias(int outputChannel, float64 value) {
+        if (outputChannel < 0 || outputChannel >= this.outputChannels) {
+            throw new ArgumentException("the output channel " + outputChannel + " of a layer with " + this.outputChannels + " output channels");
+        }
+        this.bias[outputChannel] = value;
+    }
+
+    public int outputHeight(int inputHeight) {
+        return this.windowCount(inputHeight, this.padding.verticalTotal(), this.kernelHeight, this.dilationHeight, this.strideHeight);
+    }
+
+    public int outputWidth(int inputWidth) {
+        return this.windowCount(inputWidth, this.padding.horizontalTotal(), this.kernelWidth, this.dilationWidth, this.strideWidth);
+    }
+
+    public FeatureMap forward(FeatureMap input) {
+        if (input.channels() != this.inputChannels) {
+            throw new LengthException("the input channels and the layer: " + input.channels() + " and " + this.inputChannels + " channels");
+        }
+        int outHeight = this.outputHeight(input.height());
+        int outWidth = this.outputWidth(input.width());
+        FeatureMap result = new FeatureMap(this.outputChannels, outHeight, outWidth);
+        for (int outputChannel = 0; outputChannel < this.outputChannels; outputChannel++) {
+            if (this.usesBias) {
+                for (int position = 0; position < outHeight * outWidth; position++) {
+                    result.planes().set(outputChannel, position, this.bias[outputChannel]);
+                }
+            }
+        }
+        int outputPerGroup = this.outputChannels / this.groups;
+        for (int inputChannel = 0; inputChannel < this.inputChannels; inputChannel++) {
+            int group = inputChannel / (this.inputChannels / this.groups);
+            for (int outputInGroup = 0; outputInGroup < outputPerGroup; outputInGroup++) {
+                int outputChannel = group * outputPerGroup + outputInGroup;
+                for (int kernelRow = 0; kernelRow < this.kernelHeight; kernelRow++) {
+                    for (int kernelColumn = 0; kernelColumn < this.kernelWidth; kernelColumn++) {
+                        int weightIndex = this.weightIndex(inputChannel, outputInGroup, kernelRow, kernelColumn);
+                        float64 weight = this.weights[weightIndex];
+                        if (weight == 0.0) {
+                            continue;
+                        }
+                        for (int inputRow = 0; inputRow < input.height(); inputRow++) {
+                            int outRow = inputRow * this.strideHeight - this.padding.top() + kernelRow * this.dilationHeight;
+                            if (outRow < 0 || outRow >= outHeight) {
+                                continue;
+                            }
+                            for (int inputColumn = 0; inputColumn < input.width(); inputColumn++) {
+                                int outColumn = inputColumn * this.strideWidth - this.padding.left() + kernelColumn * this.dilationWidth;
+                                if (outColumn < 0 || outColumn >= outWidth) {
+                                    continue;
+                                }
+                                int position = outRow * outWidth + outColumn;
+                                float64 current = result.planes().at(outputChannel, position);
+                                result.planes().set(outputChannel, position, current + weight * input.planes().at(inputChannel, inputRow * input.width() + inputColumn));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return result;
+    }
+
+    private int weightIndex(int inputChannel, int outputChannel, int kernelRow, int kernelColumn) {
+        if (inputChannel < 0 || inputChannel >= this.inputChannels || outputChannel < 0 || outputChannel >= this.outputChannels / this.groups || kernelRow < 0 || kernelRow >= this.kernelHeight || kernelColumn < 0 || kernelColumn >= this.kernelWidth) {
+            throw new ArgumentException("a weight at " + inputChannel + "," + outputChannel + "," + kernelRow + "," + kernelColumn + " of a layer with " + this.inputChannels + " input channels and " + this.outputChannels / this.groups + " output channels per group");
+        }
+        return (inputChannel * (this.outputChannels / this.groups) + outputChannel) * this.kernelHeight * this.kernelWidth + kernelRow * this.kernelWidth + kernelColumn;
+    }
+
+    private int windowCount(int inputSize, int padTotal, int kernelSize, int dilation, int stride) {
+        int size = (inputSize - 1) * stride - padTotal + dilation * (kernelSize - 1) + 1;
+        if (size <= 0) {
+            throw new ArgumentException("a transposed convolution with kernel " + kernelSize + ", stride " + stride + " and " + padTotal + " padding positions answers a non-positive size " + size);
+        }
+        return size;
+    }
+}

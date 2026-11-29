@@ -1,0 +1,16 @@
+{
+    "name": "model_checks",
+    "version": "0.1.0",
+    "description": "Model-family checks for the convolutional network bundle",
+    "author": "Silver",
+    "copyright": "Copyright 2026",
+    "entry": "tests/model_checks.sr",
+    "sources": [
+        "tests/model_checks.sr"
+    ],
+    "imports": [
+        "deps/ndarray.qs",
+        "cnn.qs"
+    ],
+    "output": "tests/output/model_checks.exe"
+}

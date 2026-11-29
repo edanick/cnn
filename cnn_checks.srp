@@ -1,0 +1,16 @@
+{
+    "name": "cnn_checks",
+    "version": "0.1.0",
+    "description": "Checks for the convolutional network bundle",
+    "author": "Silver",
+    "copyright": "Copyright 2026",
+    "entry": "tests/cnn_checks.sr",
+    "sources": [
+        "tests/cnn_checks.sr"
+    ],
+    "imports": [
+        "deps/ndarray.qs",
+        "cnn.qs"
+    ],
+    "output": "tests/output/cnn_checks.exe"
+}

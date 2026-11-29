@@ -1,0 +1,265 @@
+mod export interpolation;
+
+import * from feature_map;
+import * from ndarray;
+import * from math;
+
+import { ArgumentException } from exception;
+
+// The supported spatial resizing rules. Nearest copies one source cell,
+// bilinear blends the four surrounding cells, and area averages the source
+// cells that fall inside a destination window.
+enum InterpolationMode {
+    Nearest,
+    Bilinear,
+    Area
+}
+
+public class Resizing {
+    private prop InterpolationMode mode;
+    private prop bool alignCorners;
+
+    construct(InterpolationMode mode = InterpolationMode.Bilinear, bool alignCorners = false) {
+        this.mode = mode;
+        this.alignCorners = alignCorners;
+    }
+
+    public InterpolationMode interpolationMode() { return this.mode; }
+    public bool alignsCorners() { return this.alignCorners; }
+
+    public FeatureMap resizeTo(FeatureMap input, int outputHeight, int outputWidth) {
+        requirePositiveSize(input.channels(), "input channel count");
+        requirePositiveSize(input.height(), "input height");
+        requirePositiveSize(input.width(), "input width");
+        requirePositiveSize(outputHeight, "output height");
+        requirePositiveSize(outputWidth, "output width");
+        if (this.mode == InterpolationMode.Nearest) {
+            return this.resizeNearest(input, outputHeight, outputWidth);
+        }
+        if (this.mode == InterpolationMode.Bilinear) {
+            return this.resizeBilinear(input, outputHeight, outputWidth);
+        }
+        return this.resizeArea(input, outputHeight, outputWidth);
+    }
+
+    public FeatureMap resizeBy(FeatureMap input, float64 verticalScale, float64 horizontalScale) {
+        int outputHeight = int(math.floor(float64(input.height()) * verticalScale));
+        int outputWidth = int(math.floor(float64(input.width()) * horizontalScale));
+        if (outputHeight < 1) { outputHeight = 1; }
+        if (outputWidth < 1) { outputWidth = 1; }
+        return this.resizeTo(input, outputHeight, outputWidth);
+    }
+
+    private FeatureMap resizeNearest(FeatureMap input, int outputHeight, int outputWidth) {
+        FeatureMap result = new FeatureMap(input.channels(), outputHeight, outputWidth);
+        float64 verticalScale = this.sourceScale(input.height(), outputHeight);
+        float64 horizontalScale = this.sourceScale(input.width(), outputWidth);
+        for (int row = 0; row < outputHeight; row++) {
+            int sourceRow = this.nearestIndex(row, verticalScale, input.height());
+            for (int column = 0; column < outputWidth; column++) {
+                int sourceColumn = this.nearestIndex(column, horizontalScale, input.width());
+                int sourcePosition = sourceRow * input.width() + sourceColumn;
+                int destination = row * outputWidth + column;
+                for (int channel = 0; channel < input.channels(); channel++) {
+                    float64 value = input.planes().at(channel, sourcePosition);
+                    result.planes().set(channel, destination, value);
+                }
+            }
+        }
+        return result;
+    }
+
+    private FeatureMap resizeBilinear(FeatureMap input, int outputHeight, int outputWidth) {
+        FeatureMap result = new FeatureMap(input.channels(), outputHeight, outputWidth);
+        float64 verticalScale = this.sourceScale(input.height(), outputHeight);
+        float64 horizontalScale = this.sourceScale(input.width(), outputWidth);
+        for (int row = 0; row < outputHeight; row++) {
+            float64 rowSource = this.sourcePosition(row, verticalScale);
+            float64 rowFloor = math.floor(rowSource);
+            int topRow = int(rowFloor);
+            float64 rowLambda1 = rowSource - rowFloor;
+            int bottomRow = topRow + 1;
+            if (bottomRow > input.height() - 1) { bottomRow = input.height() - 1; }
+            float64 rowLambda0 = 1.0 - rowLambda1;
+            for (int column = 0; column < outputWidth; column++) {
+                float64 columnSource = this.sourcePosition(column, horizontalScale);
+                float64 columnFloor = math.floor(columnSource);
+                int leftColumn = int(columnFloor);
+                float64 columnLambda1 = columnSource - columnFloor;
+                int rightColumn = leftColumn + 1;
+                if (rightColumn > input.width() - 1) { rightColumn = input.width() - 1; }
+                float64 columnLambda0 = 1.0 - columnLambda1;
+                int topLeft = topRow * input.width() + leftColumn;
+                int topRight = topRow * input.width() + rightColumn;
+                int bottomLeft = bottomRow * input.width() + leftColumn;
+                int bottomRight = bottomRow * input.width() + rightColumn;
+                int destination = row * outputWidth + column;
+                for (int channel = 0; channel < input.channels(); channel++) {
+                    float64 upper = columnLambda0 * input.planes().at(channel, topLeft) + columnLambda1 * input.planes().at(channel, topRight);
+                    float64 lower = columnLambda0 * input.planes().at(channel, bottomLeft) + columnLambda1 * input.planes().at(channel, bottomRight);
+                    float64 value = rowLambda0 * upper + rowLambda1 * lower;
+                    result.planes().set(channel, destination, value);
+                }
+            }
+        }
+        return result;
+    }
+
+    private FeatureMap resizeArea(FeatureMap input, int outputHeight, int outputWidth) {
+        FeatureMap result = new FeatureMap(input.channels(), outputHeight, outputWidth);
+        for (int row = 0; row < outputHeight; row++) {
+            int rowStart = windowStart(row, outputHeight, input.height());
+            int rowEnd = windowEnd(row, outputHeight, input.height());
+            for (int column = 0; column < outputWidth; column++) {
+                int columnStart = windowStart(column, outputWidth, input.width());
+                int columnEnd = windowEnd(column, outputWidth, input.width());
+                int destination = row * outputWidth + column;
+                for (int channel = 0; channel < input.channels(); channel++) {
+                    float64 total = 0.0;
+                    int cells = 0;
+                    for (int sourceRow = rowStart; sourceRow < rowEnd; sourceRow++) {
+                        for (int sourceColumn = columnStart; sourceColumn < columnEnd; sourceColumn++) {
+                            float64 value = input.planes().at(channel, sourceRow * input.width() + sourceColumn);
+                            total = total + value;
+                            cells++;
+                        }
+                    }
+                    result.planes().set(channel, destination, total / float64(cells));
+                }
+            }
+        }
+        return result;
+    }
+
+    private float64 sourceScale(int inputSize, int outputSize) {
+        if (this.alignCorners) {
+            if (outputSize > 1) {
+                return float64(inputSize - 1) / float64(outputSize - 1);
+            }
+            return 0.0;
+        }
+        return float64(inputSize) / float64(outputSize);
+    }
+
+    private int nearestIndex(int destination, float64 scale, int inputSize) {
+        float64 source = float64(destination) * scale;
+        int index = int(math.floor(source));
+        if (index > inputSize - 1) { index = inputSize - 1; }
+        if (index < 0) { index = 0; }
+        return index;
+    }
+
+    private float64 sourcePosition(int destination, float64 scale) {
+        if (this.alignCorners) {
+            return float64(destination) * scale;
+        }
+        float64 source = scale * (float64(destination) + 0.5) - 0.5;
+        if (source < 0.0) { return 0.0; }
+        return source;
+    }
+}
+
+// Moves the sub-channel values of a dense channel grid into spatial positions,
+// widening the grid by the factor and shrinking the channel count by its
+// square. The caller supplies the dense channel layout.
+public class PixelShuffle {
+    private prop int factor;
+
+    construct(int factor) {
+        requirePositiveFactor(factor);
+        this.factor = factor;
+    }
+
+    public int factor() { return this.factor; }
+
+    public FeatureMap forward(FeatureMap input) {
+        int squared = this.factor * this.factor;
+        requirePositiveSize(input.channels(), "input channel count");
+        requirePositiveSize(input.height(), "input height");
+        requirePositiveSize(input.width(), "input width");
+        if (input.channels() % squared != 0) {
+            throw new ArgumentException("the input channels " + input.channels() + " must be divisible by the square " + squared + " of the shuffle factor");
+        }
+        int outputChannels = input.channels() / squared;
+        int outputWidth = input.width() * this.factor;
+        int outputHeight = input.height() * this.factor;
+        FeatureMap result = new FeatureMap(outputChannels, outputHeight, outputWidth);
+        for (int outputChannel = 0; outputChannel < outputChannels; outputChannel++) {
+            for (int shiftRow = 0; shiftRow < this.factor; shiftRow++) {
+                for (int shiftColumn = 0; shiftColumn < this.factor; shiftColumn++) {
+                    int inputChannel = outputChannel * squared + shiftRow * this.factor + shiftColumn;
+                    for (int inputRow = 0; inputRow < input.height(); inputRow++) {
+                        int outputRow = inputRow * this.factor + shiftRow;
+                        for (int inputColumn = 0; inputColumn < input.width(); inputColumn++) {
+                            int outputColumn = inputColumn * this.factor + shiftColumn;
+                            float64 value = input.planes().at(inputChannel, inputRow * input.width() + inputColumn);
+                            result.planes().set(outputChannel, outputRow * outputWidth + outputColumn, value);
+                        }
+                    }
+                }
+            }
+        }
+        return result;
+    }
+}
+
+// The inverse of PixelShuffle: spatial positions become sub-channel values.
+public class PixelUnshuffle {
+    private prop int factor;
+
+    construct(int factor) {
+        requirePositiveFactor(factor);
+        this.factor = factor;
+    }
+
+    public int factor() { return this.factor; }
+
+    public FeatureMap forward(FeatureMap input) {
+        int squared = this.factor * this.factor;
+        requirePositiveSize(input.channels(), "input channel count");
+        requirePositiveSize(input.height(), "input height");
+        requirePositiveSize(input.width(), "input width");
+        if (input.height() % this.factor != 0 || input.width() % this.factor != 0) {
+            throw new ArgumentException("the input grid " + input.height() + " by " + input.width() + " must be divisible by the unshuffle factor " + this.factor);
+        }
+        int outputChannels = input.channels() * squared;
+        int outputWidth = input.width() / this.factor;
+        int outputHeight = input.height() / this.factor;
+        FeatureMap result = new FeatureMap(outputChannels, outputHeight, outputWidth);
+        for (int inputChannel = 0; inputChannel < input.channels(); inputChannel++) {
+            int outputBase = inputChannel * squared;
+            for (int inputRow = 0; inputRow < input.height(); inputRow++) {
+                int outputRow = inputRow / this.factor;
+                int shiftRow = inputRow % this.factor;
+                for (int inputColumn = 0; inputColumn < input.width(); inputColumn++) {
+                    int outputColumn = inputColumn / this.factor;
+                    int shiftColumn = inputColumn % this.factor;
+                    int outputChannel = outputBase + shiftRow * this.factor + shiftColumn;
+                    float64 value = input.planes().at(inputChannel, inputRow * input.width() + inputColumn);
+                    result.planes().set(outputChannel, outputRow * outputWidth + outputColumn, value);
+                }
+            }
+        }
+        return result;
+    }
+}
+
+private void requirePositiveFactor(int factor) {
+    if (factor <= 0) {
+        throw new ArgumentException("a shuffle factor must be positive, but got " + factor);
+    }
+}
+
+private void requirePositiveSize(int size, string description) {
+    if (size <= 0) {
+        throw new ArgumentException("a resize needs a positive " + description + ", but got " + size);
+    }
+}
+
+private int windowStart(int outputIndex, int outputSize, int inputSize) {
+    return (outputIndex / outputSize) * inputSize + ((outputIndex % outputSize) * inputSize) / outputSize;
+}
+
+private int windowEnd(int outputIndex, int outputSize, int inputSize) {
+    return 1 + ((outputIndex + 1) * inputSize - 1) / outputSize;
+}

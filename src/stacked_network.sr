@@ -1,0 +1,176 @@
+mod export stacked_network;
+
+import * from ndarray;
+
+import * from math;
+
+import * from feature_map;
+import * from padding;
+import * from convolution;
+import * from pooling;
+import * from normalization;
+import * from activation;
+import * from blocks;
+
+import { ArgumentException, LengthException } from exception;
+
+// A plain convolution stack from a flat layout. A positive entry is a
+// three-by-three convolution with one cell of padding, followed by a channel
+// normalization and a rectification. A zero is a two-by-two pooling of stride
+// two. The head pools the final map to a fixed grid and applies three affine
+// transforms, with rectification after the first two.
+public class StackedNetwork {
+    private prop int[] layout;
+    private prop ConvolutionUnit[] convolutions;
+    private prop MaximumPooling[] pools;
+    private prop int featureCount;
+    private prop int classCount;
+    private prop int hiddenWidth;
+    private prop Matrix firstWeights;
+    private prop float64[] firstBias;
+    private prop Matrix secondWeights;
+    private prop float64[] secondBias;
+    private prop Matrix outputWeights;
+    private prop float64[] outputBias;
+
+    construct(int[] layout, int classCount, int hiddenWidth) {
+        if (layout.length == 0) {
+            throw new ArgumentException("a stacked network needs a non-empty layout");
+        }
+        if (classCount <= 0 || hiddenWidth <= 0) {
+            throw new ArgumentException("a stacked network needs positive class and hidden widths, not " + classCount + " and " + hiddenWidth);
+        }
+        this.layout = [];
+        this.convolutions = [];
+        this.pools = [];
+        int channels = 0;
+        for (int index = 0; index < layout.length; index++) {
+            int width = layout[index];
+            if (width < 0) {
+                throw new ArgumentException("a layout entry is negative: " + width);
+            }
+            this.layout.add(width);
+            if (width == 0) {
+                this.pools.add(new MaximumPooling(2, 2, Padding.none(), 2, 2));
+            } else {
+                int inputChannels = channels == 0 ? 3 : channels;
+                ConvolutionLayer layer = new ConvolutionLayer(inputChannels, width, 3, 3, Padding.symmetric(1, 1, PaddingMode.Zeros), 1, 1, 1, 1, 1, false);
+                this.convolutions.add(ConvolutionUnit.withBatchNormalization(layer, new BatchNormalization(width), ActivationFunction.Relu));
+                channels = width;
+            }
+        }
+        if (channels <= 0 || this.pools.length == 0) {
+            throw new ArgumentException("a layout needs at least one convolution and one pooling");
+        }
+        this.featureCount = channels * 7 * 7;
+        this.classCount = classCount;
+        this.hiddenWidth = hiddenWidth;
+        this.firstWeights = new Matrix(hiddenWidth, this.featureCount);
+        this.firstBias = zeroed(hiddenWidth);
+        this.secondWeights = new Matrix(hiddenWidth, hiddenWidth);
+        this.secondBias = zeroed(hiddenWidth);
+        this.outputWeights = new Matrix(classCount, hiddenWidth);
+        this.outputBias = zeroed(classCount);
+    }
+
+    public static StackedNetwork withLayout(int layout, int classCount) {
+        if (layout == 11) {
+            return new StackedNetwork([64, 0, 128, 0, 256, 256, 0, 512, 512, 0, 512, 512, 0], classCount, 4096);
+        }
+        if (layout == 13) {
+            return new StackedNetwork([64, 64, 0, 128, 128, 0, 256, 256, 0, 512, 512, 0, 512, 512, 0], classCount, 4096);
+        }
+        if (layout == 16) {
+            return new StackedNetwork([64, 64, 0, 128, 128, 0, 256, 256, 256, 0, 512, 512, 512, 0, 512, 512, 512, 0], classCount, 4096);
+        }
+        if (layout == 19) {
+            return new StackedNetwork([64, 64, 0, 128, 128, 0, 256, 256, 256, 256, 0, 512, 512, 512, 512, 0, 512, 512, 512, 512, 0], classCount, 4096);
+        }
+        throw new ArgumentException("an unknown stacked layout was requested: " + layout);
+    }
+
+    public int layoutLength() { return this.layout.length; }
+    public int layoutAt(int index) { return this.layout[index]; }
+    public int convolutionCount() { return this.convolutions.length; }
+    public ConvolutionUnit convolutionUnitAt(int index) { return this.convolutions[index]; }
+    public int poolingCount() { return this.pools.length; }
+    public MaximumPooling poolingAt(int index) { return this.pools[index]; }
+    public int featureCount() { return this.featureCount; }
+    public int classCount() { return this.classCount; }
+    public int hiddenWidth() { return this.hiddenWidth; }
+
+    public Matrix firstAffineWeights() { return this.firstWeights; }
+    public float64 firstAffineWeight(int label, int feature) { return this.firstWeights.at(label, feature); }
+    public void setFirstAffineWeight(int label, int feature, float64 value) { this.firstWeights.set(label, feature, value); }
+    public float64 firstAffineBiasAt(int label) { return this.firstBias[label]; }
+    public void setFirstAffineBias(int label, float64 value) { this.firstBias[label] = value; }
+
+    public Matrix secondAffineWeights() { return this.secondWeights; }
+    public float64 secondAffineWeight(int label, int feature) { return this.secondWeights.at(label, feature); }
+    public void setSecondAffineWeight(int label, int feature, float64 value) { this.secondWeights.set(label, feature, value); }
+    public float64 secondAffineBiasAt(int label) { return this.secondBias[label]; }
+    public void setSecondAffineBias(int label, float64 value) { this.secondBias[label] = value; }
+
+    public Matrix outputAffineWeights() { return this.outputWeights; }
+    public float64 outputAffineWeight(int label, int feature) { return this.outputWeights.at(label, feature); }
+    public void setOutputAffineWeight(int label, int feature, float64 value) { this.outputWeights.set(label, feature, value); }
+    public float64 outputAffineBiasAt(int label) { return this.outputBias[label]; }
+    public void setOutputAffineBias(int label, float64 value) { this.outputBias[label] = value; }
+
+    // The flattened fixed grid before the first affine transform. A pooling
+    // entry whose grid has already shrunk below the window is skipped: the
+    // window could not cover a smaller map, and skipping keeps the head shape
+    // defined for tiny inputs without changing any reference-sized layout.
+    public float64[] features(FeatureMap input) {
+        FeatureMap current = input;
+        int convolutionIndex = 0;
+        int poolIndex = 0;
+        for (int index = 0; index < this.layout.length; index++) {
+            int width = this.layout[index];
+            if (width == 0) {
+                if (current.height() >= 2 && current.width() >= 2) {
+                    current = this.pools[poolIndex].forward(current);
+                }
+                poolIndex++;
+            } else {
+                current = this.convolutions[convolutionIndex].forward(current);
+                convolutionIndex++;
+            }
+        }
+        FeatureMap pooled = new AdaptiveAveragePooling(7, 7).forward(current);
+        return pooled.values();
+    }
+
+    public float64[] forward(FeatureMap input) {
+        float64[] first = this.firstWeights.multiplyVector(this.features(input));
+        first = rectified(first, this.firstBias);
+        float64[] second = this.secondWeights.multiplyVector(first);
+        second = rectified(second, this.secondBias);
+        float64[] logits = this.outputWeights.multiplyVector(second);
+        for (int label = 0; label < this.classCount; label++) {
+            logits[label] += this.outputBias[label];
+        }
+        return logits;
+    }
+
+    public float64[] probabilities(FeatureMap input) {
+        return softmax(this.forward(input));
+    }
+}
+
+private float64[] zeroed(int count) {
+    float64[] result = [];
+    for (int index = 0; index < count; index++) {
+        result.add(0.0);
+    }
+    return result;
+}
+
+private float64[] rectified(float64[] values, float64[] bias) {
+    float64[] result = [];
+    for (int index = 0; index < values.length; index++) {
+        float64 value = values[index] + bias[index];
+        result.add(value > 0.0 ? value : 0.0);
+    }
+    return result;
+}

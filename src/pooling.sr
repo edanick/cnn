@@ -1,0 +1,299 @@
+mod export pooling;
+
+import * from math;
+
+import * from ndarray;
+
+import * from feature_map;
+import * from padding;
+
+import { ArgumentException, LengthException } from exception;
+
+// The number of windows along one axis. This is the reference rule: a floor
+// division unless ceil mode is requested, and in ceil mode the final window
+// must still start inside the padded input.
+private int windowCount(int inputSize, int left, int right, int kernelSize, int dilation, int stride, bool ceilMode) {
+    int effective = dilation * (kernelSize - 1) + 1;
+    if (left > effective / 2 || right > effective / 2) {
+        throw new ArgumentException("a padding of " + left + " and " + right + " exceeds half of the effective kernel " + effective);
+    }
+    int numerator = inputSize + left + right - effective;
+    if (numerator < 0) {
+        throw new ArgumentException("a kernel reaching " + effective + " cells does not fit an input of " + inputSize + " with " + (left + right) + " padding cells");
+    }
+    int count = numerator / stride + 1;
+    if (ceilMode) {
+        count = (numerator + stride - 1) / stride + 1;
+        if ((count - 1) * stride >= inputSize + left) {
+            count--;
+        }
+    }
+    return count;
+}
+
+private void requireKernel(int kernelHeight, int kernelWidth, int strideHeight, int strideWidth, int dilationHeight, int dilationWidth) {
+    if (kernelHeight <= 0 || kernelWidth <= 0 || strideHeight <= 0 || strideWidth <= 0 || dilationHeight <= 0 || dilationWidth <= 0) {
+        throw new ArgumentException("pooling needs positive kernels, strides and dilations, not " + kernelHeight + " by " + kernelWidth + ", " + strideHeight + " by " + strideWidth + ", " + dilationHeight + " by " + dilationWidth);
+    }
+}
+
+// Maximum pooling over a sliding window. Padded cells are not considered; a
+// window with no input cell answers zero.
+public class MaximumPooling {
+    private prop int kernelHeight;
+    private prop int kernelWidth;
+    private prop int strideHeight;
+    private prop int strideWidth;
+    private prop int dilationHeight;
+    private prop int dilationWidth;
+    private prop Padding padding;
+    private prop bool ceilMode;
+
+    construct(int kernelHeight, int kernelWidth, Padding padding, int strideHeight = 1, int strideWidth = 1, int dilationHeight = 1, int dilationWidth = 1, bool ceilMode = false) {
+        requireKernel(kernelHeight, kernelWidth, strideHeight, strideWidth, dilationHeight, dilationWidth);
+        if (padding == null) {
+            throw new ArgumentException("pooling needs a padding; use Padding.none() for no padding");
+        }
+        this.kernelHeight = kernelHeight;
+        this.kernelWidth = kernelWidth;
+        this.strideHeight = strideHeight;
+        this.strideWidth = strideWidth;
+        this.dilationHeight = dilationHeight;
+        this.dilationWidth = dilationWidth;
+        this.padding = padding;
+        this.ceilMode = ceilMode;
+    }
+
+    public int kernelHeight() { return this.kernelHeight; }
+    public int kernelWidth() { return this.kernelWidth; }
+    public int strideHeight() { return this.strideHeight; }
+    public int strideWidth() { return this.strideWidth; }
+    public Padding padding() { return this.padding; }
+    public bool usesCeilMode() { return this.ceilMode; }
+
+    public int outputHeight(int inputHeight) {
+        return windowCount(inputHeight, this.padding.top(), this.padding.bottom(), this.kernelHeight, this.dilationHeight, this.strideHeight, this.ceilMode);
+    }
+
+    public int outputWidth(int inputWidth) {
+        return windowCount(inputWidth, this.padding.left(), this.padding.right(), this.kernelWidth, this.dilationWidth, this.strideWidth, this.ceilMode);
+    }
+
+    public FeatureMap forward(FeatureMap input) {
+        int outHeight = this.outputHeight(input.height());
+        int outWidth = this.outputWidth(input.width());
+        FeatureMap result = new FeatureMap(input.channels(), outHeight, outWidth);
+        for (int channel = 0; channel < input.channels(); channel++) {
+            for (int outRow = 0; outRow < outHeight; outRow++) {
+                for (int outColumn = 0; outColumn < outWidth; outColumn++) {
+                    float64 maximum = 0.0;
+                    bool found = false;
+                    for (int kernelRow = 0; kernelRow < this.kernelHeight; kernelRow++) {
+                        int inputRow = outRow * this.strideHeight - this.padding.top() + kernelRow * this.dilationHeight;
+                        if (inputRow < 0 || inputRow >= input.height()) {
+                            continue;
+                        }
+                        for (int kernelColumn = 0; kernelColumn < this.kernelWidth; kernelColumn++) {
+                            int inputColumn = outColumn * this.strideWidth - this.padding.left() + kernelColumn * this.dilationWidth;
+                            if (inputColumn < 0 || inputColumn >= input.width()) {
+                                continue;
+                            }
+                            float64 value = input.planes().at(channel, inputRow * input.width() + inputColumn);
+                            if (!found || value > maximum) {
+                                maximum = value;
+                                found = true;
+                            }
+                        }
+                    }
+                    result.planes().set(channel, outRow * outWidth + outColumn, found ? maximum : 0.0);
+                }
+            }
+        }
+        return result;
+    }
+}
+
+// Average pooling over a sliding window. The divisor is the whole window when
+// padding is counted, otherwise the number of input cells it actually saw.
+public class AveragePooling {
+    private prop int kernelHeight;
+    private prop int kernelWidth;
+    private prop int strideHeight;
+    private prop int strideWidth;
+    private prop Padding padding;
+    private prop bool countIncludesPadding;
+    private prop bool ceilMode;
+
+    construct(int kernelHeight, int kernelWidth, Padding padding, int strideHeight = 1, int strideWidth = 1, bool countIncludesPadding = true, bool ceilMode = false) {
+        requireKernel(kernelHeight, kernelWidth, strideHeight, strideWidth, 1, 1);
+        if (padding == null) {
+            throw new ArgumentException("pooling needs a padding; use Padding.none() for no padding");
+        }
+        this.kernelHeight = kernelHeight;
+        this.kernelWidth = kernelWidth;
+        this.strideHeight = strideHeight;
+        this.strideWidth = strideWidth;
+        this.padding = padding;
+        this.countIncludesPadding = countIncludesPadding;
+        this.ceilMode = ceilMode;
+    }
+
+    public int kernelHeight() { return this.kernelHeight; }
+    public int kernelWidth() { return this.kernelWidth; }
+    public int strideHeight() { return this.strideHeight; }
+    public int strideWidth() { return this.strideWidth; }
+    public Padding padding() { return this.padding; }
+    public bool countsPadding() { return this.countIncludesPadding; }
+    public bool usesCeilMode() { return this.ceilMode; }
+
+    public int outputHeight(int inputHeight) {
+        return windowCount(inputHeight, this.padding.top(), this.padding.bottom(), this.kernelHeight, 1, this.strideHeight, this.ceilMode);
+    }
+
+    public int outputWidth(int inputWidth) {
+        return windowCount(inputWidth, this.padding.left(), this.padding.right(), this.kernelWidth, 1, this.strideWidth, this.ceilMode);
+    }
+
+    public FeatureMap forward(FeatureMap input) {
+        int outHeight = this.outputHeight(input.height());
+        int outWidth = this.outputWidth(input.width());
+        FeatureMap result = new FeatureMap(input.channels(), outHeight, outWidth);
+        int windowCells = this.kernelHeight * this.kernelWidth;
+        for (int channel = 0; channel < input.channels(); channel++) {
+            for (int outRow = 0; outRow < outHeight; outRow++) {
+                for (int outColumn = 0; outColumn < outWidth; outColumn++) {
+                    float64 total = 0.0;
+                    int counted = 0;
+                    for (int kernelRow = 0; kernelRow < this.kernelHeight; kernelRow++) {
+                        int inputRow = outRow * this.strideHeight - this.padding.top() + kernelRow;
+                        if (inputRow < 0 || inputRow >= input.height()) {
+                            continue;
+                        }
+                        for (int kernelColumn = 0; kernelColumn < this.kernelWidth; kernelColumn++) {
+                            int inputColumn = outColumn * this.strideWidth - this.padding.left() + kernelColumn;
+                            if (inputColumn < 0 || inputColumn >= input.width()) {
+                                continue;
+                            }
+                            total += input.planes().at(channel, inputRow * input.width() + inputColumn);
+                            counted++;
+                        }
+                    }
+                    int divisor = this.countIncludesPadding ? windowCells : counted;
+                    result.planes().set(channel, outRow * outWidth + outColumn, divisor > 0 ? total / float64(divisor) : 0.0);
+                }
+            }
+        }
+        return result;
+    }
+}
+
+// The window boundaries of adaptive pooling. These are the integer formulas
+// used by the reference kernel: start = (a / b) * c + ((a % b) * c) / b and
+// end = 1 + ((a + 1) * c - 1) / b, where a is the output index, b the output
+// size and c the input size.
+private int startIndex(int outputIndex, int outputSize, int inputSize) {
+    return (outputIndex / outputSize) * inputSize + ((outputIndex % outputSize) * inputSize) / outputSize;
+}
+
+private int endIndex(int outputIndex, int outputSize, int inputSize) {
+    return 1 + ((outputIndex + 1) * inputSize - 1) / outputSize;
+}
+
+private void requireOutputSize(int height, int width) {
+    if (height <= 0 || width <= 0) {
+        throw new ArgumentException("adaptive pooling needs a positive output size, not " + height + " by " + width);
+    }
+}
+
+public class AdaptiveAveragePooling {
+    private prop int outputHeight;
+    private prop int outputWidth;
+
+    construct(int outputHeight, int outputWidth) {
+        requireOutputSize(outputHeight, outputWidth);
+        this.outputHeight = outputHeight;
+        this.outputWidth = outputWidth;
+    }
+
+    public static AdaptiveAveragePooling global() {
+        return new AdaptiveAveragePooling(1, 1);
+    }
+
+    public int outputHeight() { return this.outputHeight; }
+    public int outputWidth() { return this.outputWidth; }
+
+    public FeatureMap forward(FeatureMap input) {
+        if (input.height() == 0 || input.width() == 0) {
+            throw new ArgumentException("adaptive pooling needs a non-empty input grid");
+        }
+        FeatureMap result = new FeatureMap(input.channels(), this.outputHeight, this.outputWidth);
+        for (int channel = 0; channel < input.channels(); channel++) {
+            for (int outRow = 0; outRow < this.outputHeight; outRow++) {
+                int firstRow = startIndex(outRow, this.outputHeight, input.height());
+                int lastRow = endIndex(outRow, this.outputHeight, input.height());
+                for (int outColumn = 0; outColumn < this.outputWidth; outColumn++) {
+                    int firstColumn = startIndex(outColumn, this.outputWidth, input.width());
+                    int lastColumn = endIndex(outColumn, this.outputWidth, input.width());
+                    float64 total = 0.0;
+                    int cells = 0;
+                    for (int row = firstRow; row < lastRow; row++) {
+                        for (int column = firstColumn; column < lastColumn; column++) {
+                            total += input.planes().at(channel, row * input.width() + column);
+                            cells++;
+                        }
+                    }
+                    result.planes().set(channel, outRow * this.outputWidth + outColumn, cells > 0 ? total / float64(cells) : 0.0);
+                }
+            }
+        }
+        return result;
+    }
+}
+
+public class AdaptiveMaximumPooling {
+    private prop int outputHeight;
+    private prop int outputWidth;
+
+    construct(int outputHeight, int outputWidth) {
+        requireOutputSize(outputHeight, outputWidth);
+        this.outputHeight = outputHeight;
+        this.outputWidth = outputWidth;
+    }
+
+    public static AdaptiveMaximumPooling global() {
+        return new AdaptiveMaximumPooling(1, 1);
+    }
+
+    public int outputHeight() { return this.outputHeight; }
+    public int outputWidth() { return this.outputWidth; }
+
+    public FeatureMap forward(FeatureMap input) {
+        if (input.height() == 0 || input.width() == 0) {
+            throw new ArgumentException("adaptive pooling needs a non-empty input grid");
+        }
+        FeatureMap result = new FeatureMap(input.channels(), this.outputHeight, this.outputWidth);
+        for (int channel = 0; channel < input.channels(); channel++) {
+            for (int outRow = 0; outRow < this.outputHeight; outRow++) {
+                int firstRow = startIndex(outRow, this.outputHeight, input.height());
+                int lastRow = endIndex(outRow, this.outputHeight, input.height());
+                for (int outColumn = 0; outColumn < this.outputWidth; outColumn++) {
+                    int firstColumn = startIndex(outColumn, this.outputWidth, input.width());
+                    int lastColumn = endIndex(outColumn, this.outputWidth, input.width());
+                    float64 maximum = 0.0;
+                    bool found = false;
+                    for (int row = firstRow; row < lastRow; row++) {
+                        for (int column = firstColumn; column < lastColumn; column++) {
+                            float64 value = input.planes().at(channel, row * input.width() + column);
+                            if (!found || value > maximum) {
+                                maximum = value;
+                                found = true;
+                            }
+                        }
+                    }
+                    result.planes().set(channel, outRow * this.outputWidth + outColumn, found ? maximum : 0.0);
+                }
+            }
+        }
+        return result;
+    }
+}

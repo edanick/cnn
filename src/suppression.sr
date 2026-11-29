@@ -1,0 +1,94 @@
+mod export suppression;
+
+import * from boxes;
+
+import { ArgumentException, LengthException } from exception;
+
+// A stable descending order: a later box with the same score keeps its place
+// after the earlier one. The reference uses a stable descending sort, so ties
+// resolve by index rather than by a value chosen by the sort implementation.
+private int[] scoresInDescendingOrder(float64[] scores) {
+    int[] order = [];
+    for (int index = 0; index < scores.length; index++) {
+        order.add(index);
+    }
+    for (int position = 1; position < order.length; position++) {
+        int moving = order[position];
+        float64 score = scores[moving];
+        int cursor = position;
+        while (cursor > 0 && scores[order[cursor - 1]] < score) {
+            order[cursor] = order[cursor - 1];
+            cursor--;
+        }
+        order[cursor] = moving;
+    }
+    return order;
+}
+
+private float64[][] boxCorners(float64[] boxes) {
+    int count = boxes.length / 4;
+    if (count * 4 != boxes.length) {
+        throw new LengthException("the boxes and their four corner values: " + boxes.length + " values");
+    }
+    float64[][] corners = [];
+    for (int box = 0; box < count; box++) {
+        float64[] one = [];
+        for (int value = 0; value < 4; value++) {
+            one.add(boxes[box * 4 + value]);
+        }
+        corners.add(one);
+    }
+    return corners;
+}
+
+// Non-maximum suppression: take the highest scoring remaining box, keep it,
+// and discard every lower scoring box whose overlap with it exceeds the
+// threshold. Boxes are corner-form values in one flat array; the result holds
+// the kept indices in descending score order.
+public int[] nonMaximumSuppression(float64[] boxes, float64[] scores, float64 threshold) {
+    int count = scores.length;
+    if (boxes.length != count * 4) {
+        throw new LengthException("the boxes and the scores: " + boxes.length + " values for " + count + " scores");
+    }
+    float64[][] corners = boxCorners(boxes);
+    float64[] areas = [];
+    for (int box = 0; box < count; box++) {
+        areas.add(boxArea(corners[box], BoxFormat.Corners));
+    }
+    int[] order = scoresInDescendingOrder(scores);
+    bool[] suppressed = [];
+    for (int box = 0; box < count; box++) {
+        suppressed.add(false);
+    }
+    int[] kept = [];
+    for (int outer = 0; outer < count; outer++) {
+        int first = order[outer];
+        if (suppressed[first]) {
+            continue;
+        }
+        kept.add(first);
+        for (int inner = outer + 1; inner < count; inner++) {
+            int second = order[inner];
+            if (suppressed[second]) {
+                continue;
+            }
+            float64 overlap = intersectionOverUnion(corners[first], corners[second]);
+            if (overlap > threshold) {
+                suppressed[second] = true;
+            }
+        }
+    }
+    return kept;
+}
+
+// Class-aware suppression: boxes of different classes are shifted by the
+// class identifier times one more than the largest coordinate, so a single
+// pass of suppression cannot compare boxes from different classes. The boxes
+// are passed in corner form; the class of each box is one identifier per box.
+public int[] suppressByClass(float64[] boxes, float64[] scores, int[] classIds, float64 threshold) {
+    if (boxes.length != scores.length * 4 || classIds.length != scores.length) {
+        throw new LengthException("the boxes, the scores and the class identifiers: " + boxes.length / 4 + ", " + scores.length + " and " + classIds.length + " entries");
+    }
+    float64[] shifted = offsetBoxesByClass(boxes, classIds);
+    return nonMaximumSuppression(shifted, scores, threshold);
+}

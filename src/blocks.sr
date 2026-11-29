@@ -1,0 +1,181 @@
+mod export blocks;
+
+import * from ndarray;
+
+import * from feature_map;
+import * from convolution;
+import * from normalization;
+import * from activation;
+
+import { ArgumentException, LengthException } from exception;
+
+// The common three-step unit of an image network: a convolution, at most one
+// normalization of its channels, and an optional elementwise activation. It is
+// a concrete class because Silver has no virtual dispatch: a network holds a
+// typed field for each kind of unit it uses.
+public class ConvolutionUnit {
+    private prop ConvolutionLayer convolution;
+    private prop BatchNormalization batchNormalization;
+    private prop GroupNormalization groupNormalization;
+    private prop ActivationFunction activation;
+    private prop float64 activationParameter;
+    private prop bool appliesActivation;
+
+    construct(ConvolutionLayer convolution, BatchNormalization batchNormalization, GroupNormalization groupNormalization, ActivationFunction activation, float64 activationParameter, bool appliesActivation) {
+        if (convolution == null) {
+            throw new ArgumentException("a convolution unit needs a convolution layer");
+        }
+        if (batchNormalization != null && groupNormalization != null) {
+            throw new ArgumentException("a convolution unit takes at most one normalization");
+        }
+        this.convolution = convolution;
+        this.batchNormalization = batchNormalization;
+        this.groupNormalization = groupNormalization;
+        this.activation = activation;
+        this.activationParameter = activationParameter;
+        this.appliesActivation = appliesActivation;
+    }
+
+    public static ConvolutionUnit plain(ConvolutionLayer convolution) {
+        return new ConvolutionUnit(convolution, null, null, ActivationFunction.Relu, 0.0, false);
+    }
+
+    public static ConvolutionUnit activated(ConvolutionLayer convolution, ActivationFunction activation) {
+        return new ConvolutionUnit(convolution, null, null, activation, 0.0, true);
+    }
+
+    public static ConvolutionUnit withBatchNormalization(ConvolutionLayer convolution, BatchNormalization normalization, ActivationFunction activation) {
+        return new ConvolutionUnit(convolution, normalization, null, activation, 0.0, true);
+    }
+
+    // A convolution and a normalization with the activation left to the
+    // caller. Residual branches need this because their activation happens
+    // after the skip connection has been added.
+    public static ConvolutionUnit normalizedOnly(ConvolutionLayer convolution, BatchNormalization normalization) {
+        return new ConvolutionUnit(convolution, normalization, null, ActivationFunction.Relu, 0.0, false);
+    }
+
+    public static ConvolutionUnit withGroupNormalization(ConvolutionLayer convolution, GroupNormalization normalization, ActivationFunction activation) {
+        return new ConvolutionUnit(convolution, null, normalization, activation, 0.0, true);
+    }
+
+    public ConvolutionLayer convolution() { return this.convolution; }
+    public BatchNormalization batchNormalization() { return this.batchNormalization; }
+    public GroupNormalization groupNormalization() { return this.groupNormalization; }
+    public bool hasActivation() { return this.appliesActivation; }
+
+    public void setActivation(ActivationFunction activation, float64 parameter) {
+        this.activation = activation;
+        this.activationParameter = parameter;
+        this.appliesActivation = true;
+    }
+
+    public FeatureMap forward(FeatureMap input) {
+        FeatureMap result = this.convolution.forward(input);
+        if (this.batchNormalization != null) {
+            result = this.batchNormalization.apply(result);
+        }
+        if (this.groupNormalization != null) {
+            result = this.groupNormalization.apply(result);
+        }
+        if (this.appliesActivation) {
+            result = Activation.applyWith(this.activation, result, this.activationParameter);
+        }
+        return result;
+    }
+}
+
+// Squeeze-and-excitation gating: the global mean of every channel is squeezed
+// into a vector, passed through a small bottleneck and a sigmoid, and used as
+// a per-channel gate on the original map.
+public class SqueezeExcitation {
+    private prop int channelCount;
+    private prop int reducedChannels;
+    private prop ConvolutionLayer reduce;
+    private prop ConvolutionLayer excite;
+    private prop ActivationFunction activation;
+
+    construct(int channelCount, int reducedChannels, ActivationFunction activation) {
+        if (channelCount <= 0 || reducedChannels <= 0) {
+            throw new ArgumentException("a squeeze-and-excitation block needs positive channel counts, not " + channelCount + " and " + reducedChannels);
+        }
+        this.channelCount = channelCount;
+        this.reducedChannels = reducedChannels;
+        this.activation = activation;
+        this.reduce = new ConvolutionLayer(channelCount, reducedChannels, 1, 1, Padding.none(), 1, 1, 1, 1, 1, true);
+        this.excite = new ConvolutionLayer(reducedChannels, channelCount, 1, 1, Padding.none(), 1, 1, 1, 1, 1, true);
+    }
+
+    public int channelCount() { return this.channelCount; }
+    public int reducedChannels() { return this.reducedChannels; }
+    public ConvolutionLayer reduceLayer() { return this.reduce; }
+    public ConvolutionLayer exciteLayer() { return this.excite; }
+
+    public FeatureMap forward(FeatureMap input) {
+        if (input.channels() != this.channelCount) {
+            throw new LengthException("the input channels and the gate: " + input.channels() + " and " + this.channelCount);
+        }
+        float64[] squeezed = [];
+        for (int channel = 0; channel < this.channelCount; channel++) {
+            squeezed.add(mean(input.channelValues(channel)));
+        }
+        FeatureMap vector = FeatureMap.fromValues(squeezed, this.channelCount, 1, 1);
+        FeatureMap reduced = Activation.apply(this.activation, this.reduce.forward(vector));
+        FeatureMap gate = Activation.apply(ActivationFunction.Sigmoid, this.excite.forward(reduced));
+        FeatureMap result = new FeatureMap(input.channels(), input.height(), input.width());
+        for (int channel = 0; channel < input.channels(); channel++) {
+            float64 factor = gate.atPosition(channel, 0);
+            for (int position = 0; position < input.positionCount(); position++) {
+                result.planes().set(channel, position, input.planes().at(channel, position) * factor);
+            }
+        }
+        return result;
+    }
+}
+
+// A learnable multiplier per channel, applied after a residual branch. The
+// values start at one, so a fresh layer is the identity.
+public class ChannelScale {
+    private prop int channelCount;
+    private prop float64[] values;
+
+    construct(int channelCount) {
+        if (channelCount <= 0) {
+            throw new ArgumentException("a channel scale needs a positive channel count, not " + channelCount);
+        }
+        this.channelCount = channelCount;
+        this.values = [];
+        for (int channel = 0; channel < channelCount; channel++) {
+            this.values.add(1.0);
+        }
+    }
+
+    public int channelCount() { return this.channelCount; }
+
+    public float64 valueAt(int channel) {
+        if (channel < 0 || channel >= this.channelCount) {
+            throw new ArgumentException("the channel " + channel + " of a scale with " + this.channelCount + " channels");
+        }
+        return this.values[channel];
+    }
+
+    public void setValue(int channel, float64 value) {
+        if (channel < 0 || channel >= this.channelCount) {
+            throw new ArgumentException("the channel " + channel + " of a scale with " + this.channelCount + " channels");
+        }
+        this.values[channel] = value;
+    }
+
+    public FeatureMap apply(FeatureMap input) {
+        if (input.channels() != this.channelCount) {
+            throw new LengthException("the input channels and the channel scale: " + input.channels() + " and " + this.channelCount);
+        }
+        FeatureMap result = new FeatureMap(input.channels(), input.height(), input.width());
+        for (int channel = 0; channel < input.channels(); channel++) {
+            for (int position = 0; position < input.positionCount(); position++) {
+                result.planes().set(channel, position, input.planes().at(channel, position) * this.values[channel]);
+            }
+        }
+        return result;
+    }
+}

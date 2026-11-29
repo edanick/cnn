@@ -1,0 +1,220 @@
+mod export activation;
+
+import * from feature_map;
+import * from math;
+
+import { ArgumentException } from exception;
+
+// Elementwise nonlinearities. Each entry of a feature map is transformed on
+// its own; the spatial shape and the channel count are preserved.
+enum ActivationFunction {
+    Relu,
+    LeakyRelu,
+    Elu,
+    Selu,
+    Celu,
+    Gelu,
+    GeluTanh,
+    Silu,
+    Sigmoid,
+    Tanh,
+    TanhShrink,
+    HardSigmoid,
+    HardSwish,
+    Relu6,
+    HardShrink,
+    SoftShrink,
+    Softplus,
+    Softsign,
+    Mish
+}
+
+public class Activation {
+    public static FeatureMap apply(ActivationFunction kind, FeatureMap map) {
+        float64 parameter = defaultParameter(kind);
+        return applyActivationMap(kind, map, parameter);
+    }
+
+    public static FeatureMap applyWith(ActivationFunction kind, FeatureMap map, float64 parameter) {
+        return applyActivationMap(kind, map, parameter);
+    }
+
+    public static float64 value(ActivationFunction kind, float64 input) {
+        float64 parameter = defaultParameter(kind);
+        return scalarActivation(kind, input, parameter);
+    }
+
+    // A call to a bundled static method that returns float64 is misread as an
+    // integer by the compiler in a float context. The scalar work therefore
+    // lives in the module-level function below, and both public static
+    // methods delegate to it.
+    public static float64 valueWith(ActivationFunction kind, float64 input, float64 parameter) {
+        return scalarActivation(kind, input, parameter);
+    }
+}
+
+// The map transformation is a module-level function: a bundled static method
+// that calls another static method throws in the interpreter.
+private FeatureMap applyActivationMap(ActivationFunction kind, FeatureMap map, float64 parameter) {
+    FeatureMap result = new FeatureMap(map.channels(), map.height(), map.width());
+    for (int channel = 0; channel < map.channels(); channel++) {
+        for (int position = 0; position < map.positionCount(); position++) {
+            float64 input = map.planes().at(channel, position);
+            float64 output = scalarActivation(kind, input, parameter);
+            result.planes().set(channel, position, output);
+        }
+    }
+    return result;
+}
+
+private float64 scalarActivation(ActivationFunction kind, float64 input, float64 parameter) {
+        if (kind == ActivationFunction.Relu) {
+            return input > 0.0 ? input : 0.0;
+        }
+        if (kind == ActivationFunction.Relu6) {
+            return clampValue(input, 0.0, 6.0);
+        }
+        if (kind == ActivationFunction.LeakyRelu) {
+            if (input >= 0.0) { return input; }
+            return parameter * input;
+        }
+        if (kind == ActivationFunction.Elu) {
+            requirePositiveParameter(parameter, "alpha");
+            if (input >= 0.0) { return input; }
+            return parameter * (math.exp(input) - 1.0);
+        }
+        if (kind == ActivationFunction.Celu) {
+            requirePositiveParameter(parameter, "alpha");
+            if (input >= 0.0) { return input; }
+            return parameter * (math.exp(input / parameter) - 1.0);
+        }
+        if (kind == ActivationFunction.Selu) {
+            if (input >= 0.0) { return 1.0507010221481323 * input; }
+            return 1.0507010221481323 * 1.6732632423543772848170429916717 * (math.exp(input) - 1.0);
+        }
+        if (kind == ActivationFunction.Gelu) {
+            return 0.5 * input * (1.0 + errorFunction(input / math.sqrt(2.0)));
+        }
+        if (kind == ActivationFunction.GeluTanh) {
+            float64 cubic = input * input * input;
+            float64 inner = 0.7978845608028654 * (input + 0.044715 * cubic);
+            return 0.5 * input * (1.0 + hyperbolicTangent(inner));
+        }
+        if (kind == ActivationFunction.Silu) {
+            return input / (1.0 + math.exp(-input));
+        }
+        if (kind == ActivationFunction.Sigmoid) {
+            return 1.0 / (1.0 + math.exp(-input));
+        }
+        if (kind == ActivationFunction.Tanh) {
+            return hyperbolicTangent(input);
+        }
+        if (kind == ActivationFunction.TanhShrink) {
+            return input - hyperbolicTangent(input);
+        }
+        if (kind == ActivationFunction.HardSigmoid) {
+            return clampValue(input + 3.0, 0.0, 6.0) / 6.0;
+        }
+        if (kind == ActivationFunction.HardSwish) {
+            return input * clampValue(input + 3.0, 0.0, 6.0) / 6.0;
+        }
+        if (kind == ActivationFunction.HardShrink) {
+            requireNonNegativeParameter(parameter, "lambda");
+            float64 magnitude = math.abs(input);
+            if (magnitude > parameter) { return input; }
+            return 0.0;
+        }
+        if (kind == ActivationFunction.SoftShrink) {
+            requireNonNegativeParameter(parameter, "lambda");
+            if (input > parameter) { return input - parameter; }
+            if (input < -parameter) { return input + parameter; }
+            return 0.0;
+        }
+        if (kind == ActivationFunction.Softplus) {
+            return softPlus(input);
+        }
+        if (kind == ActivationFunction.Softsign) {
+            return input / (1.0 + math.abs(input));
+        }
+        if (kind == ActivationFunction.Mish) {
+            return input * hyperbolicTangent(softPlus(input));
+        }
+        throw new ArgumentException("an unknown activation function was requested");
+}
+
+private float64 defaultParameter(ActivationFunction kind) {
+    if (kind == ActivationFunction.LeakyRelu) { return 0.01; }
+    if (kind == ActivationFunction.Elu || kind == ActivationFunction.Celu) { return 1.0; }
+    if (kind == ActivationFunction.HardShrink || kind == ActivationFunction.SoftShrink) { return 0.5; }
+    return 0.0;
+}
+
+private void requirePositiveParameter(float64 value, string description) {
+    if (!(value > 0.0)) {
+        throw new ArgumentException("the " + description + " of an activation must be positive, but got " + value);
+    }
+}
+
+private void requireNonNegativeParameter(float64 value, string description) {
+    if (value < 0.0) {
+        throw new ArgumentException("the " + description + " of an activation must be non-negative, but got " + value);
+    }
+}
+
+private float64 clampValue(float64 value, float64 lower, float64 upper) {
+    if (value < lower) { return lower; }
+    if (value > upper) { return upper; }
+    return value;
+}
+
+// A local hyperbolic tangent. Values beyond the saturated range are clamped
+// so the exponential never grows without bound.
+private float64 hyperbolicTangent(float64 value) {
+    if (value > 20.0) { return 1.0; }
+    if (value < -20.0) { return -1.0; }
+    bool negative = value < 0.0;
+    float64 magnitude = negative ? -value : value;
+    float64 exponent = math.exp(2.0 * magnitude);
+    float64 result = (exponent - 1.0) / (exponent + 1.0);
+    if (negative) { return -result; }
+    return result;
+}
+
+private float64 softPlus(float64 value) {
+    if (value > 36.0) { return math.exp(value); }
+    float64 positive = value;
+    if (positive < 0.0) { positive = 0.0; }
+    return positive + math.ln(1.0 + math.exp(-math.abs(value)));
+}
+
+// A local error function. The series on the inner interval has positive
+// terms, so it does not lose digits to cancellation; the complement outside
+// it uses a downward-evaluated continued fraction.
+private float64 errorFunction(float64 value) {
+    float64 magnitude = math.abs(value);
+    float64 result = 0.0;
+    if (magnitude <= 2.5) {
+        float64 term = magnitude;
+        float64 total = magnitude;
+        float64 factor = 2.0 * magnitude * magnitude;
+        for (int index = 1; index <= 80; index++) {
+            term = term * factor / float64(2 * index + 1);
+            total = total + term;
+        }
+        result = 1.1283791670955126 * math.exp(-magnitude * magnitude) * total;
+    } else {
+        result = 1.0 - complementaryErrorFunction(magnitude);
+    }
+    if (value < 0.0) { return -result; }
+    return result;
+}
+
+private float64 complementaryErrorFunction(float64 value) {
+    float64 denominator = 2.0 * value * value;
+    float64 tail = 1.0;
+    for (int index = 80; index >= 1; index--) {
+        float64 ratio = float64(index) / denominator;
+        tail = 1.0 / (1.0 + ratio * tail);
+    }
+    return math.exp(-value * value) / (value * math.sqrt(math.pi)) * tail;
+}

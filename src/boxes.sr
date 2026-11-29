@@ -1,0 +1,157 @@
+mod export boxes;
+
+import * from math;
+import * from ndarray;
+
+import { ArgumentException, LengthException } from exception;
+
+// The ways a box is written. Corners holds x1, y1, x2, y2. CornerSize holds
+// x, y, width, height. CenterSize holds center x, center y, width, height.
+enum BoxFormat {
+    Corners,
+    CornerSize,
+    CenterSize
+}
+
+// A box is four numbers in one flat array. A collection of boxes is one flat
+// array of four values per box. This keeps the arithmetic in the numeric core
+// and avoids a second container type for geometry.
+private int requireBoxCount(float64[] values, int count) {
+    if (values.length != count * 4) {
+        throw new LengthException("the box values and the box count: " + values.length + " values for " + count + " boxes");
+    }
+    return count;
+}
+
+private float64[] cornerBox(float64[] box, BoxFormat format) {
+    if (box.length != 4) {
+        throw new LengthException("a box holds four values, not " + box.length);
+    }
+    if (format == BoxFormat.Corners) {
+        float64[] copy = [];
+        for (int index = 0; index < 4; index++) {
+            copy.add(box[index]);
+        }
+        return copy;
+    }
+    if (format == BoxFormat.CornerSize) {
+        return [box[0], box[1], box[0] + box[2], box[1] + box[3]];
+    }
+    return [box[0] - 0.5 * box[2], box[1] - 0.5 * box[3], box[0] + 0.5 * box[2], box[1] + 0.5 * box[3]];
+}
+
+// Converts one box between the three formats.
+public float64[] convertBox(float64[] box, BoxFormat sourceFormat, BoxFormat targetFormat) {
+    float64[] corners = cornerBox(box, sourceFormat);
+    if (targetFormat == BoxFormat.Corners) {
+        return corners;
+    }
+    float64 width = corners[2] - corners[0];
+    float64 height = corners[3] - corners[1];
+    if (targetFormat == BoxFormat.CornerSize) {
+        return [corners[0], corners[1], width, height];
+    }
+    return [0.5 * (corners[0] + corners[2]), 0.5 * (corners[1] + corners[3]), width, height];
+}
+
+// The area of one box. A box whose corners are reversed has zero area.
+public float64 boxArea(float64[] box, BoxFormat format) {
+    float64[] corners = cornerBox(box, format);
+    float64 width = corners[2] - corners[0];
+    float64 height = corners[3] - corners[1];
+    if (width < 0.0) { width = 0.0; }
+    if (height < 0.0) { height = 0.0; }
+    return width * height;
+}
+
+// Clips a corner-form box to an image. The reference clips x to [0, width]
+// and y to [0, height] without reordering the corners.
+public float64[] clipBox(float64[] box, float64 imageWidth, float64 imageHeight) {
+    float64[] corners = cornerBox(box, BoxFormat.Corners);
+    if (corners[0] < 0.0) { corners[0] = 0.0; }
+    if (corners[1] < 0.0) { corners[1] = 0.0; }
+    if (corners[2] > imageWidth) { corners[2] = imageWidth; }
+    if (corners[3] > imageHeight) { corners[3] = imageHeight; }
+    return corners;
+}
+
+// Keeps boxes whose width and height are both greater than the minimum size.
+public float64[] removeSmallBoxes(float64[] boxes, float64 minimumSize) {
+    float64[] kept = [];
+    for (int index = 0; index < boxes.length; index += 4) {
+        float64 width = boxes[index + 2] - boxes[index];
+        float64 height = boxes[index + 3] - boxes[index + 1];
+        if (width > minimumSize && height > minimumSize) {
+            kept.add(boxes[index]);
+            kept.add(boxes[index + 1]);
+            kept.add(boxes[index + 2]);
+            kept.add(boxes[index + 3]);
+        }
+    }
+    return kept;
+}
+
+private float64 intersectionArea(float64[] first, float64[] second) {
+    float64 left = math.max(first[0], second[0]);
+    float64 top = math.max(first[1], second[1]);
+    float64 right = math.min(first[2], second[2]);
+    float64 bottom = math.min(first[3], second[3]);
+    float64 width = right - left;
+    float64 height = bottom - top;
+    if (width < 0.0) { width = 0.0; }
+    if (height < 0.0) { height = 0.0; }
+    return width * height;
+}
+
+// Intersection over union of two corner-form boxes. Two empty boxes answer
+// zero rather than dividing by zero.
+public float64 intersectionOverUnion(float64[] first, float64[] second) {
+    float64 intersection = intersectionArea(first, second);
+    float64 union = boxArea(first, BoxFormat.Corners) + boxArea(second, BoxFormat.Corners) - intersection;
+    if (union <= 0.0) {
+        return 0.0;
+    }
+    return intersection / union;
+}
+
+// One row per box of the first collection, one column per box of the second.
+// The result is a matrix from the numeric core, not a second matrix type.
+public Matrix pairwiseIntersectionOverUnion(float64[] leftBoxes, float64[] rightBoxes) {
+    int leftCount = requireBoxCount(leftBoxes, leftBoxes.length / 4);
+    int rightCount = requireBoxCount(rightBoxes, rightBoxes.length / 4);
+    Matrix result = new Matrix(leftCount, rightCount);
+    for (int left = 0; left < leftCount; left++) {
+        float64[] first = [];
+        for (int value = 0; value < 4; value++) {
+            first.add(leftBoxes[left * 4 + value]);
+        }
+        for (int right = 0; right < rightCount; right++) {
+            float64[] second = [];
+            for (int value = 0; value < 4; value++) {
+                second.add(rightBoxes[right * 4 + value]);
+            }
+            result.set(left, right, intersectionOverUnion(first, second));
+        }
+    }
+    return result;
+}
+
+// The coordinate trick used by class-aware suppression: a class identifier
+// shifts every box far enough that boxes of different classes cannot overlap.
+public float64[] offsetBoxesByClass(float64[] boxes, int[] classIds) {
+    requireBoxCount(boxes, classIds.length);
+    float64 largest = 0.0;
+    for (int index = 0; index < boxes.length; index++) {
+        if (boxes[index] > largest) {
+            largest = boxes[index];
+        }
+    }
+    float64[] shifted = [];
+    for (int box = 0; box < classIds.length; box++) {
+        float64 offset = float64(classIds[box]) * (largest + 1.0);
+        for (int value = 0; value < 4; value++) {
+            shifted.add(boxes[box * 4 + value] + offset);
+        }
+    }
+    return shifted;
+}

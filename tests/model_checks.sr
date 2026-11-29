@@ -1,0 +1,151 @@
+import * from math;
+import * from ndarray;
+
+import { ArgumentException, LengthException } from exception;
+
+import * from feature_map;
+import * from padding;
+import * from convolution;
+import * from pooling;
+import * from normalization;
+import * from activation;
+import * from blocks;
+import * from residual_network;
+import * from stacked_network;
+import * from dense_network;
+import * from depthwise_network;
+
+void main() {
+    residualBlockChecks();
+    residualNetworkChecks();
+    stackedNetworkChecks();
+    denseNetworkChecks();
+    depthwiseNetworkChecks();
+    printline("all model family checks passed");
+}
+
+void residualBlockChecks() {
+    // With identity weights the two convolutions of a basic block each pass
+    // the input through; the residual add doubles it.
+    BasicResidualBlock block = new BasicResidualBlock(2, 2, 1);
+    requireTrue(!block.usesDownsample(), "a basic block with equal channels and stride one has no shortcut");
+    requireTrue(block.expansion() == 1 && block.finalChannels() == 2, "the basic block has no expansion");
+    setIdentityConvolution(block.firstUnit().convolution(), 2, 2, 3);
+    setIdentityConvolution(block.secondUnit().convolution(), 2, 2, 3);
+    FeatureMap input = FeatureMap.filled(2, 2, 2, 1.0);
+    FeatureMap result = block.forward(input);
+    requireTrue(result.channels() == 2 && result.height() == 2 && result.width() == 2, "a block with stride one keeps the shape");
+    requireClose(result.atPosition(0, 0), 2.0, 1e-3, "the residual add doubles an identity branch");
+
+    BasicResidualBlock downsampling = new BasicResidualBlock(2, 4, 2);
+    requireTrue(downsampling.usesDownsample(), "a block with a stride of two has a shortcut");
+    FeatureMap grown = downsampling.forward(FeatureMap.filled(2, 4, 4, 1.0));
+    requireTrue(grown.channels() == 4 && grown.height() == 2 && grown.width() == 2, "the shortcut projection matches the new channels and shape");
+
+    BottleneckResidualBlock bottleneck = new BottleneckResidualBlock(4, 8, 2);
+    requireTrue(bottleneck.expansion() == 4 && bottleneck.finalChannels() == 32, "a bottleneck block expands by four");
+    FeatureMap bottleneckResult = bottleneck.forward(FeatureMap.filled(4, 5, 5, 1.0));
+    requireTrue(bottleneckResult.channels() == 32 && bottleneckResult.height() == 3 && bottleneckResult.width() == 3, "the bottleneck projection has the expanded width");
+}
+
+void residualNetworkChecks() {
+    ResidualNetwork shallow = ResidualNetwork.withDepth(18, 2);
+    requireTrue(shallow.blockCount() == 8 && shallow.basicBlockCount() == 8, "an eighteen layer network has eight basic blocks");
+    requireTrue(shallow.featureCount() == 512, "the basic residual head has five hundred twelve features");
+    float64[] features = shallow.features(FeatureMap.filled(3, 4, 4, 1.0));
+    requireTrue(features.length == 512, "global pooling produces one value per channel");
+    float64[] logits = shallow.forward(FeatureMap.filled(3, 4, 4, 1.0));
+    requireTrue(logits.length == 2, "the classifier answers one logit per class");
+    shallow.setClassifierWeight(0, 0, 0.0);
+    shallow.setClassifierWeight(1, 1, 0.0);
+    shallow.setClassifierBias(0, 0.25);
+    shallow.setClassifierBias(1, -0.5);
+    float64[] changed = shallow.forward(FeatureMap.filled(3, 4, 4, 1.0));
+    requireClose(changed[0], 0.25, 1e-9, "the classifier bias is added to the first logit");
+    requireClose(changed[1], -0.5, 1e-9, "the classifier bias is added to the second logit");
+    float64[] probabilities = shallow.probabilities(FeatureMap.filled(3, 4, 4, 1.0));
+    requireTrue(probabilities.length == 2, "the probability vector has one entry per class");
+
+    ResidualNetwork deeper = ResidualNetwork.withDepth(50, 2);
+    requireTrue(deeper.bottleneckBlockCount() == 16 && deeper.basicBlockCount() == 0, "a fifty layer network uses bottleneck blocks");
+    requireTrue(deeper.featureCount() == 2048, "the bottleneck head has two thousand forty eight features");
+    float64[] deepFeatures = deeper.features(FeatureMap.filled(3, 4, 4, 1.0));
+    requireTrue(deepFeatures.length == 2048, "the bottleneck network pools every channel");
+}
+
+void stackedNetworkChecks() {
+    StackedNetwork network = StackedNetwork.withLayout(11, 2);
+    requireTrue(network.convolutionCount() == 8 && network.poolingCount() == 5, "the eleven layer layout has eight convolutions and five pools");
+    requireTrue(network.featureCount() == 25088, "the stacked head has five hundred twelve channels over a seven by seven grid");
+    float64[] features = network.features(FeatureMap.filled(3, 4, 4, 1.0));
+    requireTrue(features.length == 25088, "the stacked network flattens its pooled grid");
+    network.setOutputAffineBias(0, 0.75);
+    float64[] logits = network.forward(FeatureMap.filled(3, 4, 4, 1.0));
+    requireTrue(logits.length == 2, "the stacked classifier answers one logit per class");
+    requireClose(logits[0] - logits[1], 0.75, 1e-9, "the output bias shifts only the first class");
+}
+
+void denseNetworkChecks() {
+    DenseConnectionNetwork network = DenseConnectionNetwork.withCounts([1, 1], 2, 2);
+    requireTrue(network.featureCount() == 35, "two dense blocks with growth two end at thirty five channels");
+    float64[] features = network.features(FeatureMap.filled(3, 4, 4, 1.0));
+    requireTrue(features.length == 35, "global pooling produces one value per dense channel");
+    network.setClassifierBias(0, 0.5);
+    float64[] logits = network.forward(FeatureMap.filled(3, 4, 4, 1.0));
+    requireTrue(logits.length == 2, "the dense classifier answers one logit per class");
+    requireClose(logits[0] - logits[1], 0.5, 1e-9, "the classifier bias shifts the first logit");
+}
+
+void depthwiseNetworkChecks() {
+    InvertedResidualBlock block = new InvertedResidualBlock(2, 2, 1, 1);
+    requireTrue(block.expansionUnit() == null, "a block with an expansion ratio of one has no expansion unit");
+    requireTrue(block.usesResidual(), "a stride-one block with equal channels uses the residual");
+    requireTrue(block.hiddenChannels() == 2, "the hidden width equals the input when the ratio is one");
+    setIdentityConvolution(block.depthwiseUnit().convolution(), 2, 2, 3);
+    setIdentityConvolution(block.projectionUnit().convolution(), 2, 2, 1);
+    FeatureMap result = block.forward(FeatureMap.filled(2, 2, 2, 1.0));
+    requireClose(result.atPosition(0, 0), 2.0, 1e-3, "the depthwise residual add doubles an identity branch");
+
+    int[] configuration = [
+        1, 4, 1, 1,
+        1, 8, 1, 1
+    ];
+    DepthwiseNetwork network = new DepthwiseNetwork(configuration, 4, 8, 2);
+    requireTrue(network.blockCount() == 2 && network.featureCount() == 8, "a two stage depthwise network has two blocks and eight head channels");
+    float64[] features = network.features(FeatureMap.filled(3, 4, 4, 1.0));
+    requireTrue(features.length == 8, "global pooling produces one value per head channel");
+    float64[] logits = network.forward(FeatureMap.filled(3, 4, 4, 1.0));
+    requireTrue(logits.length == 2, "the depthwise classifier answers one logit per class");
+}
+
+void setIdentityConvolution(ConvolutionLayer layer, int inputChannels, int outputChannels, int size) {
+    int commonChannels = inputChannels;
+    if (outputChannels < commonChannels) {
+        commonChannels = outputChannels;
+    }
+    for (int channel = 0; channel < commonChannels; channel++) {
+        int inputInGroup = channel;
+        if (layer.groups() == inputChannels && inputChannels == outputChannels) {
+            inputInGroup = 0;
+        }
+        layer.setWeight(channel, inputInGroup, size / 2, size / 2, 1.0);
+    }
+}
+
+void requireClose(float64 actual, float64 expected, float64 tolerance, string description) {
+    float64 difference = actual - expected;
+    if (difference < 0.0) {
+        difference = -difference;
+    }
+    if (difference > tolerance) {
+        printline("FAIL: " + description + " expected " + expected + " but got " + actual);
+        throw description;
+    }
+}
+
+void requireTrue(bool condition, string description) {
+    if (!condition) {
+        printline("FAIL: " + description);
+        throw description;
+    }
+}

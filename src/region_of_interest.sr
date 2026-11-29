@@ -1,0 +1,209 @@
+mod export region_of_interest;
+
+import * from math;
+
+import * from feature_map;
+
+import { ArgumentException, LengthException } from exception;
+
+// Bilinear sampling of one channel at a fractional position. The four source
+// cells are clamped at the grid edges, exactly as the reference sampler does;
+// a box coordinate is never clipped here, only the interpolation position.
+private float64 sampleBilinear(FeatureMap map, int channel, float64 row, float64 column) {
+    float64 coordinateRow = row;
+    float64 coordinateColumn = column;
+    if (coordinateRow < 0.0) { coordinateRow = 0.0; }
+    if (coordinateColumn < 0.0) { coordinateColumn = 0.0; }
+    int rowLow = int(coordinateRow);
+    int columnLow = int(coordinateColumn);
+    int rowHigh = rowLow;
+    int columnHigh = columnLow;
+    if (rowLow < map.height() - 1) {
+        rowHigh = rowLow + 1;
+    }
+    if (columnLow < map.width() - 1) {
+        columnHigh = columnLow + 1;
+    }
+    float64 weightRow = coordinateRow - float64(rowLow);
+    float64 weightColumn = coordinateColumn - float64(columnLow);
+    float64 upperLeft = map.planes().at(channel, rowLow * map.width() + columnLow);
+    float64 upperRight = map.planes().at(channel, rowLow * map.width() + columnHigh);
+    float64 lowerLeft = map.planes().at(channel, rowHigh * map.width() + columnLow);
+    float64 lowerRight = map.planes().at(channel, rowHigh * map.width() + columnHigh);
+    float64 top = (1.0 - weightColumn) * upperLeft + weightColumn * upperRight;
+    float64 bottom = (1.0 - weightColumn) * lowerLeft + weightColumn * lowerRight;
+    return (1.0 - weightRow) * top + weightRow * bottom;
+}
+
+private void requireBox(float64[] box) {
+    if (box.length != 4) {
+        throw new LengthException("a region box holds four coordinates, not " + box.length);
+    }
+}
+
+// Extracts a fixed-size map from a box by sampling a regular grid and
+// interpolating bilinearly at every sample. The number of samples per bin is
+// either exact (a positive sampling ratio) or adaptive (the ceiling of the
+// bin size).
+public class RegionAlignment {
+    private prop int pooledHeight;
+    private prop int pooledWidth;
+    private prop float64 spatialScale;
+    private prop int samplingRatio;
+    private prop bool aligned;
+
+    construct(int pooledHeight, int pooledWidth, float64 spatialScale = 1.0, int samplingRatio = -1, bool aligned = false) {
+        if (pooledHeight <= 0 || pooledWidth <= 0) {
+            throw new ArgumentException("a pooled region needs a positive height and width, not " + pooledHeight + " by " + pooledWidth);
+        }
+        if (spatialScale <= 0.0) {
+            throw new ArgumentException("a region needs a positive spatial scale, not " + spatialScale);
+        }
+        this.pooledHeight = pooledHeight;
+        this.pooledWidth = pooledWidth;
+        this.spatialScale = spatialScale;
+        this.samplingRatio = samplingRatio;
+        this.aligned = aligned;
+    }
+
+    public int pooledHeight() { return this.pooledHeight; }
+    public int pooledWidth() { return this.pooledWidth; }
+    public float64 spatialScale() { return this.spatialScale; }
+    public int samplingRatio() { return this.samplingRatio; }
+    public bool isAligned() { return this.aligned; }
+
+    // The box holds x1, y1, x2, y2 in input-image coordinates. The result
+    // holds one channel per input channel and the configured pooled grid.
+    public FeatureMap align(FeatureMap map, float64[] box) {
+        requireBox(box);
+        if (map.height() == 0 || map.width() == 0) {
+            throw new ArgumentException("cannot align a region of an empty feature map");
+        }
+        float64 shift = this.aligned ? 0.5 : 0.0;
+        float64 startX = box[0] * this.spatialScale - shift;
+        float64 startY = box[1] * this.spatialScale - shift;
+        float64 regionWidth = box[2] * this.spatialScale - shift - startX;
+        float64 regionHeight = box[3] * this.spatialScale - shift - startY;
+        if (!this.aligned) {
+            if (regionWidth < 1.0) { regionWidth = 1.0; }
+            if (regionHeight < 1.0) { regionHeight = 1.0; }
+        }
+        float64 binHeight = regionHeight / float64(this.pooledHeight);
+        float64 binWidth = regionWidth / float64(this.pooledWidth);
+        int samplesY = this.samplingRatio;
+        int samplesX = this.samplingRatio;
+        if (samplesY <= 0) {
+            samplesY = int(math.ceil(binHeight));
+        }
+        if (samplesX <= 0) {
+            samplesX = int(math.ceil(binWidth));
+        }
+        if (samplesY < 1) { samplesY = 1; }
+        if (samplesX < 1) { samplesX = 1; }
+        int sampleCount = samplesY * samplesX;
+        FeatureMap result = new FeatureMap(map.channels(), this.pooledHeight, this.pooledWidth);
+        for (int channel = 0; channel < map.channels(); channel++) {
+            for (int pooledRow = 0; pooledRow < this.pooledHeight; pooledRow++) {
+                for (int pooledColumn = 0; pooledColumn < this.pooledWidth; pooledColumn++) {
+                    float64 total = 0.0;
+                    for (int sampleRow = 0; sampleRow < samplesY; sampleRow++) {
+                        float64 row = startY + float64(pooledRow) * binHeight + (float64(sampleRow) + 0.5) * (binHeight / float64(samplesY));
+                        for (int sampleColumn = 0; sampleColumn < samplesX; sampleColumn++) {
+                            float64 column = startX + float64(pooledColumn) * binWidth + (float64(sampleColumn) + 0.5) * (binWidth / float64(samplesX));
+                            total += sampleBilinear(map, channel, row, column);
+                        }
+                    }
+                    result.planes().set(channel, pooledRow * this.pooledWidth + pooledColumn, total / float64(sampleCount));
+                }
+            }
+        }
+        return result;
+    }
+
+    // Aligns every box of a batch. Each entry holds the sample index first,
+    // followed by the four coordinates.
+    public FeatureMap[] alignBatch(FeatureMap[] maps, float64[] boxes) {
+        if (boxes.length % 5 != 0) {
+            throw new LengthException("a batch of boxes holds five values per entry, not " + boxes.length);
+        }
+        FeatureMap[] results = [];
+        for (int box = 0; box < boxes.length; box += 5) {
+            int sample = int(boxes[box]);
+            if (sample < 0 || sample >= maps.length) {
+                throw new ArgumentException("the box names the sample " + sample + " of a batch with " + maps.length + " maps");
+            }
+            float64[] coordinates = [];
+            for (int value = 1; value < 5; value++) {
+                coordinates.add(boxes[box + value]);
+            }
+            results.add(this.align(maps[sample], coordinates));
+        }
+        return results;
+    }
+}
+
+// Region pooling takes the maximum value of each bin instead of interpolating.
+public class RegionPooling {
+    private prop int pooledHeight;
+    private prop int pooledWidth;
+    private prop float64 spatialScale;
+
+    construct(int pooledHeight, int pooledWidth, float64 spatialScale = 1.0) {
+        if (pooledHeight <= 0 || pooledWidth <= 0) {
+            throw new ArgumentException("a pooled region needs a positive height and width, not " + pooledHeight + " by " + pooledWidth);
+        }
+        if (spatialScale <= 0.0) {
+            throw new ArgumentException("a region needs a positive spatial scale, not " + spatialScale);
+        }
+        this.pooledHeight = pooledHeight;
+        this.pooledWidth = pooledWidth;
+        this.spatialScale = spatialScale;
+    }
+
+    public int pooledHeight() { return this.pooledHeight; }
+    public int pooledWidth() { return this.pooledWidth; }
+    public float64 spatialScale() { return this.spatialScale; }
+
+    public FeatureMap pool(FeatureMap map, float64[] box) {
+        requireBox(box);
+        if (map.height() == 0 || map.width() == 0) {
+            throw new ArgumentException("cannot pool a region of an empty feature map");
+        }
+        float64 startX = box[0] * this.spatialScale;
+        float64 startY = box[1] * this.spatialScale;
+        float64 regionWidth = box[2] * this.spatialScale - startX;
+        float64 regionHeight = box[3] * this.spatialScale - startY;
+        FeatureMap result = new FeatureMap(map.channels(), this.pooledHeight, this.pooledWidth);
+        for (int channel = 0; channel < map.channels(); channel++) {
+            for (int pooledRow = 0; pooledRow < this.pooledHeight; pooledRow++) {
+                int top = int(math.floor(startY + float64(pooledRow) * regionHeight / float64(this.pooledHeight)));
+                int bottom = int(math.ceil(startY + float64(pooledRow + 1) * regionHeight / float64(this.pooledHeight)));
+                if (top < 0) { top = 0; }
+                if (bottom > map.height()) { bottom = map.height(); }
+                if (bottom <= top) { bottom = top + 1; }
+                if (bottom > map.height()) { bottom = map.height(); }
+                for (int pooledColumn = 0; pooledColumn < this.pooledWidth; pooledColumn++) {
+                    int left = int(math.floor(startX + float64(pooledColumn) * regionWidth / float64(this.pooledWidth)));
+                    int right = int(math.ceil(startX + float64(pooledColumn + 1) * regionWidth / float64(this.pooledWidth)));
+                    if (left < 0) { left = 0; }
+                    if (right > map.width()) { right = map.width(); }
+                    if (right <= left) { right = left + 1; }
+                    if (right > map.width()) { right = map.width(); }
+                    float64 maximum = 0.0;
+                    bool filled = false;
+                    for (int row = top; row < bottom; row++) {
+                        for (int column = left; column < right; column++) {
+                            float64 value = map.planes().at(channel, row * map.width() + column);
+                            if (!filled || value > maximum) {
+                                maximum = value;
+                                filled = true;
+                            }
+                        }
+                    }
+                    result.planes().set(channel, pooledRow * this.pooledWidth + pooledColumn, maximum);
+                }
+            }
+        }
+        return result;
+    }
+}

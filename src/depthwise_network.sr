@@ -1,0 +1,190 @@
+mod export depthwise_network;
+
+import * from ndarray;
+
+import * from math;
+
+import * from feature_map;
+import * from padding;
+import * from convolution;
+import * from pooling;
+import * from normalization;
+import * from activation;
+import * from blocks;
+
+import { ArgumentException, LengthException } from exception;
+
+// An inverted residual block: a pointwise expansion, a depthwise spatial
+// convolution and a pointwise projection with no trailing activation. The
+// input is added back when the stride is one and the channel counts agree.
+public class InvertedResidualBlock {
+    private prop int inputChannels;
+    private prop int outputChannels;
+    private prop int hiddenChannels;
+    private prop int stride;
+    private prop ConvolutionUnit expansion;
+    private prop ConvolutionUnit depthwise;
+    private prop ConvolutionUnit projection;
+    private prop bool usesResidual;
+
+    construct(int inputChannels, int outputChannels, int expansionRatio, int stride) {
+        if (inputChannels <= 0 || outputChannels <= 0 || expansionRatio <= 0) {
+            throw new ArgumentException("an inverted residual block needs positive channels and expansion, not " + inputChannels + ", " + outputChannels + " and " + expansionRatio);
+        }
+        if (stride != 1 && stride != 2) {
+            throw new ArgumentException("an inverted residual block needs a stride of one or two, not " + stride);
+        }
+        int hidden = int(math.round(float64(inputChannels) * float64(expansionRatio)));
+        if (hidden <= 0) {
+            throw new ArgumentException("an expanded channel count must be positive");
+        }
+        this.inputChannels = inputChannels;
+        this.outputChannels = outputChannels;
+        this.hiddenChannels = hidden;
+        this.stride = stride;
+        this.usesResidual = stride == 1 && inputChannels == outputChannels;
+        if (expansionRatio != 1) {
+            ConvolutionLayer expand = new ConvolutionLayer(inputChannels, hidden, 1, 1, Padding.none(), 1, 1, 1, 1, 1, false);
+            this.expansion = ConvolutionUnit.withBatchNormalization(expand, new BatchNormalization(hidden), ActivationFunction.Relu6);
+        } else {
+            this.expansion = null;
+        }
+        ConvolutionLayer spatial = new ConvolutionLayer(hidden, hidden, 3, 3, Padding.symmetric(1, 1, PaddingMode.Zeros), stride, stride, 1, 1, hidden, false);
+        this.depthwise = ConvolutionUnit.withBatchNormalization(spatial, new BatchNormalization(hidden), ActivationFunction.Relu6);
+        ConvolutionLayer project = new ConvolutionLayer(hidden, outputChannels, 1, 1, Padding.none(), 1, 1, 1, 1, 1, false);
+        this.projection = ConvolutionUnit.normalizedOnly(project, new BatchNormalization(outputChannels));
+    }
+
+    public int inputChannels() { return this.inputChannels; }
+    public int outputChannels() { return this.outputChannels; }
+    public int hiddenChannels() { return this.hiddenChannels; }
+    public int stride() { return this.stride; }
+    public bool usesResidual() { return this.usesResidual; }
+    public ConvolutionUnit expansionUnit() { return this.expansion; }
+    public ConvolutionUnit depthwiseUnit() { return this.depthwise; }
+    public ConvolutionUnit projectionUnit() { return this.projection; }
+
+    public FeatureMap forward(FeatureMap input) {
+        if (input.channels() != this.inputChannels) {
+            throw new LengthException("the input channels and the block: " + input.channels() + " and " + this.inputChannels);
+        }
+        FeatureMap current = input;
+        if (this.expansion != null) {
+            current = this.expansion.forward(current);
+        }
+        current = this.depthwise.forward(current);
+        current = this.projection.forward(current);
+        if (this.usesResidual) {
+            current = current.added(input);
+        }
+        return current;
+    }
+}
+
+// A depthwise-separable image network built from a flat stage configuration.
+// Each stage is expansion ratio, output channels, repeats and stride, in that
+// order, so no second container type is needed for the configuration.
+public class DepthwiseNetwork {
+    private prop ConvolutionUnit stem;
+    private prop ConvolutionUnit classifierPreparation;
+    private prop InvertedResidualBlock[] blocks;
+    private prop int featureCount;
+    private prop int classCount;
+    private prop Matrix classifierWeights;
+    private prop float64[] classifierBias;
+
+    construct(int[] configuration, int stemChannels, int lastChannels, int classCount) {
+        if (configuration.length == 0 || configuration.length % 4 != 0) {
+            throw new ArgumentException("a depthwise configuration holds four values per stage, not " + configuration.length);
+        }
+        if (stemChannels <= 0 || lastChannels <= 0 || classCount <= 0) {
+            throw new ArgumentException("a depthwise network needs positive channel and class counts");
+        }
+        ConvolutionLayer first = new ConvolutionLayer(3, stemChannels, 3, 3, Padding.symmetric(1, 1, PaddingMode.Zeros), 2, 2, 1, 1, 1, false);
+        this.stem = ConvolutionUnit.withBatchNormalization(first, new BatchNormalization(stemChannels), ActivationFunction.Relu6);
+        this.blocks = [];
+        int channels = stemChannels;
+        for (int stage = 0; stage < configuration.length; stage += 4) {
+            int ratio = configuration[stage];
+            int width = configuration[stage + 1];
+            int repeats = configuration[stage + 2];
+            int stride = configuration[stage + 3];
+            if (width <= 0 || repeats <= 0 || ratio <= 0) {
+                throw new ArgumentException("a stage needs a positive ratio, width and repeat count");
+            }
+            for (int repeat = 0; repeat < repeats; repeat++) {
+                int blockStride = repeat == 0 ? stride : 1;
+                this.blocks.add(new InvertedResidualBlock(channels, width, ratio, blockStride));
+                channels = width;
+            }
+        }
+        ConvolutionLayer last = new ConvolutionLayer(channels, lastChannels, 1, 1, Padding.none(), 1, 1, 1, 1, 1, false);
+        this.classifierPreparation = ConvolutionUnit.withBatchNormalization(last, new BatchNormalization(lastChannels), ActivationFunction.Relu6);
+        this.featureCount = lastChannels;
+        this.classCount = classCount;
+        this.classifierWeights = new Matrix(classCount, lastChannels);
+        this.classifierBias = [];
+        for (int label = 0; label < classCount; label++) {
+            this.classifierBias.add(0.0);
+        }
+    }
+
+    public static DepthwiseNetwork standard(int classCount) {
+        int[] configuration = [
+            1, 16, 1, 1,
+            6, 24, 2, 2,
+            6, 32, 3, 2,
+            6, 64, 4, 2,
+            6, 96, 3, 1,
+            6, 160, 3, 2,
+            6, 320, 1, 1
+        ];
+        return new DepthwiseNetwork(configuration, 32, 1280, classCount);
+    }
+
+    public ConvolutionUnit stemUnit() { return this.stem; }
+    public int blockCount() { return this.blocks.length; }
+    public InvertedResidualBlock blockAt(int index) { return this.blocks[index]; }
+    public ConvolutionUnit classifierPreparationUnit() { return this.classifierPreparation; }
+    public int featureCount() { return this.featureCount; }
+    public int classCount() { return this.classCount; }
+
+    public float64 classifierWeight(int label, int feature) {
+        return this.classifierWeights.at(label, feature);
+    }
+
+    public void setClassifierWeight(int label, int feature, float64 value) {
+        this.classifierWeights.set(label, feature, value);
+    }
+
+    public float64 classifierBiasAt(int label) {
+        return this.classifierBias[label];
+    }
+
+    public void setClassifierBias(int label, float64 value) {
+        this.classifierBias[label] = value;
+    }
+
+    public float64[] features(FeatureMap input) {
+        FeatureMap current = this.stem.forward(input);
+        for (int index = 0; index < this.blocks.length; index++) {
+            current = this.blocks[index].forward(current);
+        }
+        current = this.classifierPreparation.forward(current);
+        FeatureMap pooled = AdaptiveAveragePooling.global().forward(current);
+        return pooled.values();
+    }
+
+    public float64[] forward(FeatureMap input) {
+        float64[] pooled = this.features(input);
+        float64[] logits = this.classifierWeights.multiplyVector(pooled);
+        for (int label = 0; label < this.classCount; label++) {
+            logits[label] += this.classifierBias[label];
+        }
+        return logits;
+    }
+
+    public float64[] probabilities(FeatureMap input) {
+        return softmax(this.forward(input));
+    }
+}

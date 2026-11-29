@@ -1,0 +1,449 @@
+mod export normalization;
+
+import * from ndarray;
+import * from feature_map;
+
+import { ArgumentException, LengthException } from exception;
+
+// Normalization layers keep one affine transform per channel. The caller owns
+// the learned scale and shift and reads the running statistics that the batch
+// forward pass accumulates; no optimizer or gradient capability is assumed.
+public class BatchNormalization {
+    private prop int channelCount;
+    private prop float64 epsilon;
+    private prop float64 momentum;
+    private prop float64[] scale;
+    private prop float64[] shift;
+    private prop float64[] runningMean;
+    private prop float64[] runningVariance;
+
+    construct(int channelCount, float64 epsilon = 1e-5, float64 momentum = 0.1) {
+        requirePositive(channelCount, "channel count");
+        if (!(epsilon > 0.0)) {
+            throw new ArgumentException("the stability term must be positive, but got " + epsilon);
+        }
+        if (momentum < 0.0 || momentum > 1.0) {
+            throw new ArgumentException("the running update momentum must lie between zero and one, but got " + momentum);
+        }
+        this.channelCount = channelCount;
+        this.epsilon = epsilon;
+        this.momentum = momentum;
+        this.scale = new float64[channelCount];
+        this.shift = new float64[channelCount];
+        this.runningMean = new float64[channelCount];
+        this.runningVariance = new float64[channelCount];
+        for (int channel = 0; channel < channelCount; channel++) {
+            this.scale[channel] = 1.0;
+            this.runningVariance[channel] = 1.0;
+        }
+    }
+
+    public int channels() { return this.channelCount; }
+    public float64 epsilon() { return this.epsilon; }
+    public float64 momentum() { return this.momentum; }
+
+    public float64 scaleAt(int channel) {
+        this.requireChannel(channel);
+        return this.scale[channel];
+    }
+
+    public void setScale(int channel, float64 value) {
+        this.requireChannel(channel);
+        this.scale[channel] = value;
+    }
+
+    public float64[] scaleValues() {
+        float64[] copy = [];
+        for (int channel = 0; channel < this.channelCount; channel++) {
+            copy.add(this.scale[channel]);
+        }
+        return copy;
+    }
+
+    public void setScaleValues(float64[] values) {
+        this.requireChannelValues(values, "scale");
+        for (int channel = 0; channel < this.channelCount; channel++) {
+            this.scale[channel] = values[channel];
+        }
+    }
+
+    public float64 shiftAt(int channel) {
+        this.requireChannel(channel);
+        return this.shift[channel];
+    }
+
+    public void setShift(int channel, float64 value) {
+        this.requireChannel(channel);
+        this.shift[channel] = value;
+    }
+
+    public float64[] shiftValues() {
+        float64[] copy = [];
+        for (int channel = 0; channel < this.channelCount; channel++) {
+            copy.add(this.shift[channel]);
+        }
+        return copy;
+    }
+
+    public void setShiftValues(float64[] values) {
+        this.requireChannelValues(values, "shift");
+        for (int channel = 0; channel < this.channelCount; channel++) {
+            this.shift[channel] = values[channel];
+        }
+    }
+
+    public float64 runningMeanAt(int channel) {
+        this.requireChannel(channel);
+        return this.runningMean[channel];
+    }
+
+    public void setRunningMean(int channel, float64 value) {
+        this.requireChannel(channel);
+        this.runningMean[channel] = value;
+    }
+
+    public float64[] runningMeanValues() {
+        float64[] copy = [];
+        for (int channel = 0; channel < this.channelCount; channel++) {
+            copy.add(this.runningMean[channel]);
+        }
+        return copy;
+    }
+
+    public void setRunningMeanValues(float64[] values) {
+        this.requireChannelValues(values, "running mean");
+        for (int channel = 0; channel < this.channelCount; channel++) {
+            this.runningMean[channel] = values[channel];
+        }
+    }
+
+    public float64 runningVarianceAt(int channel) {
+        this.requireChannel(channel);
+        return this.runningVariance[channel];
+    }
+
+    public void setRunningVariance(int channel, float64 value) {
+        this.requireChannel(channel);
+        this.runningVariance[channel] = value;
+    }
+
+    public float64[] runningVarianceValues() {
+        float64[] copy = [];
+        for (int channel = 0; channel < this.channelCount; channel++) {
+            copy.add(this.runningVariance[channel]);
+        }
+        return copy;
+    }
+
+    public void setRunningVarianceValues(float64[] values) {
+        this.requireChannelValues(values, "running variance");
+        for (int channel = 0; channel < this.channelCount; channel++) {
+            this.runningVariance[channel] = values[channel];
+        }
+    }
+
+    // Evaluation: the running statistics are treated as fixed parameters.
+    public FeatureMap apply(FeatureMap input) {
+        this.requireShape(input);
+        FeatureMap result = new FeatureMap(this.channelCount, input.height(), input.width());
+        for (int channel = 0; channel < this.channelCount; channel++) {
+            float64 mean = this.runningMean[channel];
+            float64 factor = this.scale[channel];
+            float64 offset = this.shift[channel];
+            float64 deviation = math.sqrt(this.runningVariance[channel] + this.epsilon);
+            for (int position = 0; position < input.positionCount(); position++) {
+                float64 value = input.planes().at(channel, position);
+                float64 normalized = (value - mean) / deviation * factor + offset;
+                result.planes().set(channel, position, normalized);
+            }
+        }
+        return result;
+    }
+
+    // Evaluation over several samples. Nothing is accumulated here.
+    public FeatureMap[] applyToBatch(FeatureMap[] batch) {
+        this.requireBatch(batch);
+        FeatureMap[] result = [];
+        for (int index = 0; index < batch.length; index++) {
+            result.add(this.apply(batch[index]));
+        }
+        return result;
+    }
+
+    // Training forward pass. The normalization uses the biased variance of the
+    // observed batch; the running estimate uses its unbiased counterpart.
+    public FeatureMap[] normalizeBatch(FeatureMap[] batch) {
+        this.requireBatch(batch);
+        int sampleCount = batch.length;
+        float64[] means = this.estimateMean(batch);
+        float64[] variances = this.estimateVariances(batch, means);
+        int observationCount = sampleCount * batch[0].positionCount();
+        for (int channel = 0; channel < this.channelCount; channel++) {
+            float64 observedMean = means[channel];
+            float64 unbiased = this.unbiasedVariance(variances[channel], observationCount);
+            float64 newMean = (1.0 - this.momentum) * this.runningMean[channel] + this.momentum * observedMean;
+            float64 newVariance = (1.0 - this.momentum) * this.runningVariance[channel] + this.momentum * unbiased;
+            this.runningMean[channel] = newMean;
+            this.runningVariance[channel] = newVariance;
+        }
+        FeatureMap[] result = [];
+        for (int index = 0; index < sampleCount; index++) {
+            FeatureMap source = batch[index];
+            FeatureMap normalized = new FeatureMap(this.channelCount, source.height(), source.width());
+            for (int channel = 0; channel < this.channelCount; channel++) {
+                float64 mean = means[channel];
+                float64 factor = this.scale[channel];
+                float64 offset = this.shift[channel];
+                float64 deviation = math.sqrt(variances[channel] + this.epsilon);
+                for (int position = 0; position < source.positionCount(); position++) {
+                    float64 value = source.planes().at(channel, position);
+                    normalized.planes().set(channel, position, (value - mean) / deviation * factor + offset);
+                }
+            }
+            result.add(normalized);
+        }
+        return result;
+    }
+
+    // Per-channel mean over all samples and all spatial positions.
+    public float64[] estimateMean(FeatureMap[] batch) {
+        this.requireBatch(batch);
+        int sampleCount = batch.length;
+        int positions = batch[0].positionCount();
+        float64 divisor = float64(sampleCount * positions);
+        float64[] result = new float64[this.channelCount];
+        for (int channel = 0; channel < this.channelCount; channel++) {
+            float64 total = 0.0;
+            for (int index = 0; index < sampleCount; index++) {
+                FeatureMap map = batch[index];
+                for (int position = 0; position < positions; position++) {
+                    total = total + map.planes().at(channel, position);
+                }
+            }
+            result[channel] = total / divisor;
+        }
+        return result;
+    }
+
+    // Per-channel biased variance around the caller's single estimated mean.
+    public float64[] estimateVariance(FeatureMap[] batch, float64 estimatedMean) {
+        float64[] means = new float64[this.channelCount];
+        for (int channel = 0; channel < this.channelCount; channel++) {
+            means[channel] = estimatedMean;
+        }
+        return this.estimateVariances(batch, means);
+    }
+
+    public float64 unbiasedVariance(float64 biasedVariance, int count) {
+        if (count <= 1) {
+            throw new ArgumentException("an unbiased variance needs more than one observation, but got " + count);
+        }
+        return biasedVariance * float64(count) / float64(count - 1);
+    }
+
+    private float64[] estimateVariances(FeatureMap[] batch, float64[] estimatedMeans) {
+        this.requireBatch(batch);
+        if (estimatedMeans.length != this.channelCount) {
+            throw new LengthException("the estimated means and the channels of the layer: " + estimatedMeans.length + " and " + this.channelCount + " entries");
+        }
+        int sampleCount = batch.length;
+        int positions = batch[0].positionCount();
+        float64 divisor = float64(sampleCount * positions);
+        float64[] result = new float64[this.channelCount];
+        for (int channel = 0; channel < this.channelCount; channel++) {
+            float64 mean = estimatedMeans[channel];
+            float64 total = 0.0;
+            for (int index = 0; index < sampleCount; index++) {
+                FeatureMap map = batch[index];
+                for (int position = 0; position < positions; position++) {
+                    float64 value = map.planes().at(channel, position);
+                    float64 difference = value - mean;
+                    total = total + difference * difference;
+                }
+            }
+            result[channel] = total / divisor;
+        }
+        return result;
+    }
+
+    private void requireShape(FeatureMap input) {
+        if (input.channels() != this.channelCount) {
+            throw new LengthException("the input channels and the layer: " + input.channels() + " and " + this.channelCount + " channels");
+        }
+    }
+
+    private void requireBatch(FeatureMap[] batch) {
+        if (batch.length == 0) {
+            throw new ArgumentException("a normalization batch needs at least one feature map");
+        }
+        FeatureMap first = batch[0];
+        this.requireShape(first);
+        for (int index = 1; index < batch.length; index++) {
+            FeatureMap map = batch[index];
+            this.requireShape(map);
+            if (map.height() != first.height() || map.width() != first.width()) {
+                throw new LengthException("the spatial grids of a batch: " + map.height() + " by " + map.width() + " and " + first.height() + " by " + first.width());
+            }
+        }
+    }
+
+    private void requireChannel(int channel) {
+        if (channel < 0 || channel >= this.channelCount) {
+            throw new ArgumentException("the channel " + channel + " of a layer with " + this.channelCount + " channels");
+        }
+    }
+
+    private void requireChannelValues(float64[] values, string description) {
+        if (values.length != this.channelCount) {
+            throw new LengthException("the " + description + " values and the channels of the layer: " + values.length + " and " + this.channelCount + " entries");
+        }
+    }
+}
+
+// Group normalization reduces each group of channels and all spatial positions
+// together. One group is the layer-style reduction; one channel per group is
+// the instance-style reduction.
+public class GroupNormalization {
+    private prop int groups;
+    private prop int channelCount;
+    private prop float64 epsilon;
+    private prop float64[] scale;
+    private prop float64[] shift;
+
+    construct(int groups, int channelCount, float64 epsilon = 1e-5) {
+        requirePositive(groups, "group count");
+        requirePositive(channelCount, "channel count");
+        if (channelCount % groups != 0) {
+            throw new ArgumentException("the channel count " + channelCount + " must be divisible by the group count " + groups);
+        }
+        if (!(epsilon > 0.0)) {
+            throw new ArgumentException("the stability term must be positive, but got " + epsilon);
+        }
+        this.groups = groups;
+        this.channelCount = channelCount;
+        this.epsilon = epsilon;
+        this.scale = new float64[channelCount];
+        this.shift = new float64[channelCount];
+        for (int channel = 0; channel < channelCount; channel++) {
+            this.scale[channel] = 1.0;
+        }
+    }
+
+    public static GroupNormalization overAllChannels(int channelCount, float64 epsilon) {
+        return new GroupNormalization(1, channelCount, epsilon);
+    }
+
+    public static GroupNormalization perChannel(int channelCount, float64 epsilon) {
+        return new GroupNormalization(channelCount, channelCount, epsilon);
+    }
+
+    public int groupCount() { return this.groups; }
+    public int channels() { return this.channelCount; }
+    public float64 epsilon() { return this.epsilon; }
+
+    public float64 scaleAt(int channel) {
+        this.requireChannel(channel);
+        return this.scale[channel];
+    }
+
+    public void setScale(int channel, float64 value) {
+        this.requireChannel(channel);
+        this.scale[channel] = value;
+    }
+
+    public float64[] scaleValues() {
+        float64[] copy = [];
+        for (int channel = 0; channel < this.channelCount; channel++) {
+            copy.add(this.scale[channel]);
+        }
+        return copy;
+    }
+
+    public void setScaleValues(float64[] values) {
+        this.requireChannelValues(values);
+        for (int channel = 0; channel < this.channelCount; channel++) {
+            this.scale[channel] = values[channel];
+        }
+    }
+
+    public float64 shiftAt(int channel) {
+        this.requireChannel(channel);
+        return this.shift[channel];
+    }
+
+    public void setShift(int channel, float64 value) {
+        this.requireChannel(channel);
+        this.shift[channel] = value;
+    }
+
+    public float64[] shiftValues() {
+        float64[] copy = [];
+        for (int channel = 0; channel < this.channelCount; channel++) {
+            copy.add(this.shift[channel]);
+        }
+        return copy;
+    }
+
+    public void setShiftValues(float64[] values) {
+        this.requireChannelValues(values);
+        for (int channel = 0; channel < this.channelCount; channel++) {
+            this.shift[channel] = values[channel];
+        }
+    }
+
+    public FeatureMap apply(FeatureMap input) {
+        if (input.channels() != this.channelCount) {
+            throw new LengthException("the input channels and the layer: " + input.channels() + " and " + this.channelCount + " channels");
+        }
+        FeatureMap result = new FeatureMap(this.channelCount, input.height(), input.width());
+        int positions = input.positionCount();
+        int channelsPerGroup = this.channelCount / this.groups;
+        float64 window = float64(channelsPerGroup * positions);
+        for (int group = 0; group < this.groups; group++) {
+            int firstChannel = group * channelsPerGroup;
+            float64 total = 0.0;
+            for (int channel = firstChannel; channel < firstChannel + channelsPerGroup; channel++) {
+                for (int position = 0; position < positions; position++) {
+                    total = total + input.planes().at(channel, position);
+                }
+            }
+            float64 mean = total / window;
+            float64 squares = 0.0;
+            for (int channel = firstChannel; channel < firstChannel + channelsPerGroup; channel++) {
+                for (int position = 0; position < positions; position++) {
+                    float64 difference = input.planes().at(channel, position) - mean;
+                    squares = squares + difference * difference;
+                }
+            }
+            float64 deviation = math.sqrt(squares / window + this.epsilon);
+            for (int channel = firstChannel; channel < firstChannel + channelsPerGroup; channel++) {
+                float64 factor = this.scale[channel];
+                float64 offset = this.shift[channel];
+                for (int position = 0; position < positions; position++) {
+                    float64 value = input.planes().at(channel, position);
+                    float64 normalized = (value - mean) / deviation * factor + offset;
+                    result.planes().set(channel, position, normalized);
+                }
+            }
+        }
+        return result;
+    }
+
+    private void requireChannel(int channel) {
+        if (channel < 0 || channel >= this.channelCount) {
+            throw new ArgumentException("the channel " + channel + " of a layer with " + this.channelCount + " channels");
+        }
+    }
+
+    private void requireChannelValues(float64[] values) {
+        if (values.length != this.channelCount) {
+            throw new LengthException("the channel values and the channels of the layer: " + values.length + " and " + this.channelCount + " entries");
+        }
+    }
+}
+
+private void requirePositive(int value, string description) {
+    if (value <= 0) {
+        throw new ArgumentException("a normalization layer needs a positive " + description + ", but got " + value);
+    }
+}

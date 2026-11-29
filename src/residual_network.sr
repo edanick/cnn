@@ -1,0 +1,282 @@
+mod export residual_network;
+
+import * from ndarray;
+
+import * from feature_map;
+import * from padding;
+import * from convolution;
+import * from pooling;
+import * from normalization;
+import * from activation;
+import * from blocks;
+
+import { ArgumentException, LengthException } from exception;
+
+// A two-convolution residual block. The first convolution may change the
+// stride and the width; the second one keeps both. The input is added back
+// after the second normalization, and the activation follows the addition.
+// A one-by-one projection prepares the input when its shape differs.
+public class BasicResidualBlock {
+    private prop int inputChannels;
+    private prop int outputChannels;
+    private prop int stride;
+    private prop ConvolutionUnit first;
+    private prop ConvolutionUnit second;
+    private prop ConvolutionUnit shortcut;
+    private prop bool usesDownsample;
+
+    construct(int inputChannels, int outputChannels, int stride) {
+        if (inputChannels <= 0 || outputChannels <= 0) {
+            throw new ArgumentException("a residual block needs positive channel counts, not " + inputChannels + " and " + outputChannels);
+        }
+        if (stride != 1 && stride != 2) {
+            throw new ArgumentException("a residual block needs a stride of one or two, not " + stride);
+        }
+        this.inputChannels = inputChannels;
+        this.outputChannels = outputChannels;
+        this.stride = stride;
+        this.usesDownsample = stride != 1 || inputChannels != outputChannels;
+        ConvolutionLayer firstLayer = new ConvolutionLayer(inputChannels, outputChannels, 3, 3, Padding.symmetric(1, 1, PaddingMode.Zeros), stride, stride, 1, 1, 1, false);
+        this.first = ConvolutionUnit.withBatchNormalization(firstLayer, new BatchNormalization(outputChannels), ActivationFunction.Relu);
+        ConvolutionLayer secondLayer = new ConvolutionLayer(outputChannels, outputChannels, 3, 3, Padding.symmetric(1, 1, PaddingMode.Zeros), 1, 1, 1, 1, 1, false);
+        this.second = ConvolutionUnit.normalizedOnly(secondLayer, new BatchNormalization(outputChannels));
+        if (this.usesDownsample) {
+            ConvolutionLayer shortcutLayer = new ConvolutionLayer(inputChannels, outputChannels, 1, 1, Padding.none(), stride, stride, 1, 1, 1, false);
+            this.shortcut = ConvolutionUnit.normalizedOnly(shortcutLayer, new BatchNormalization(outputChannels));
+        } else {
+            this.shortcut = null;
+        }
+    }
+
+    public int inputChannels() { return this.inputChannels; }
+    public int outputChannels() { return this.outputChannels; }
+    public int stride() { return this.stride; }
+    public int expansion() { return 1; }
+    public int finalChannels() { return this.outputChannels; }
+    public bool usesDownsample() { return this.usesDownsample; }
+    public ConvolutionUnit firstUnit() { return this.first; }
+    public ConvolutionUnit secondUnit() { return this.second; }
+    public ConvolutionUnit shortcutUnit() { return this.shortcut; }
+
+    public FeatureMap forward(FeatureMap input) {
+        if (input.channels() != this.inputChannels) {
+            throw new LengthException("the input channels and the block: " + input.channels() + " and " + this.inputChannels);
+        }
+        FeatureMap current = this.first.forward(input);
+        current = this.second.forward(current);
+        FeatureMap identity = input;
+        if (this.shortcut != null) {
+            identity = this.shortcut.forward(input);
+        }
+        return Activation.applyWith(ActivationFunction.Relu, current.added(identity), 0.0);
+    }
+}
+
+// A three-convolution residual block. The middle convolution carries the
+// stride, and the last one widens the map by the expansion factor. As in the
+// basic block, the activation follows the addition.
+public class BottleneckResidualBlock {
+    private prop int inputChannels;
+    private prop int outputChannels;
+    private prop int stride;
+    private prop int finalChannels;
+    private prop ConvolutionUnit first;
+    private prop ConvolutionUnit second;
+    private prop ConvolutionUnit third;
+    private prop ConvolutionUnit shortcut;
+    private prop bool usesDownsample;
+
+    construct(int inputChannels, int outputChannels, int stride) {
+        if (inputChannels <= 0 || outputChannels <= 0) {
+            throw new ArgumentException("a bottleneck block needs positive channel counts, not " + inputChannels + " and " + outputChannels);
+        }
+        if (stride != 1 && stride != 2) {
+            throw new ArgumentException("a bottleneck block needs a stride of one or two, not " + stride);
+        }
+        int widened = outputChannels * 4;
+        this.inputChannels = inputChannels;
+        this.outputChannels = outputChannels;
+        this.stride = stride;
+        this.finalChannels = widened;
+        this.usesDownsample = stride != 1 || inputChannels != widened;
+        ConvolutionLayer firstLayer = new ConvolutionLayer(inputChannels, outputChannels, 1, 1, Padding.none(), 1, 1, 1, 1, 1, false);
+        this.first = ConvolutionUnit.withBatchNormalization(firstLayer, new BatchNormalization(outputChannels), ActivationFunction.Relu);
+        ConvolutionLayer secondLayer = new ConvolutionLayer(outputChannels, outputChannels, 3, 3, Padding.symmetric(1, 1, PaddingMode.Zeros), stride, stride, 1, 1, 1, false);
+        this.second = ConvolutionUnit.withBatchNormalization(secondLayer, new BatchNormalization(outputChannels), ActivationFunction.Relu);
+        ConvolutionLayer thirdLayer = new ConvolutionLayer(outputChannels, widened, 1, 1, Padding.none(), 1, 1, 1, 1, 1, false);
+        this.third = ConvolutionUnit.normalizedOnly(thirdLayer, new BatchNormalization(widened));
+        if (this.usesDownsample) {
+            ConvolutionLayer shortcutLayer = new ConvolutionLayer(inputChannels, widened, 1, 1, Padding.none(), stride, stride, 1, 1, 1, false);
+            this.shortcut = ConvolutionUnit.normalizedOnly(shortcutLayer, new BatchNormalization(widened));
+        } else {
+            this.shortcut = null;
+        }
+    }
+
+    public int inputChannels() { return this.inputChannels; }
+    public int outputChannels() { return this.outputChannels; }
+    public int stride() { return this.stride; }
+    public int expansion() { return 4; }
+    public int finalChannels() { return this.finalChannels; }
+    public bool usesDownsample() { return this.usesDownsample; }
+    public ConvolutionUnit firstUnit() { return this.first; }
+    public ConvolutionUnit secondUnit() { return this.second; }
+    public ConvolutionUnit thirdUnit() { return this.third; }
+    public ConvolutionUnit shortcutUnit() { return this.shortcut; }
+
+    public FeatureMap forward(FeatureMap input) {
+        if (input.channels() != this.inputChannels) {
+            throw new LengthException("the input channels and the block: " + input.channels() + " and " + this.inputChannels);
+        }
+        FeatureMap current = this.first.forward(input);
+        current = this.second.forward(current);
+        current = this.third.forward(current);
+        FeatureMap identity = input;
+        if (this.shortcut != null) {
+            identity = this.shortcut.forward(input);
+        }
+        return Activation.applyWith(ActivationFunction.Relu, current.added(identity), 0.0);
+    }
+}
+
+// A residual image network built from four stage widths. All basic blocks or
+// all bottleneck blocks live in one flat array each; only one of the two
+// arrays holds values. The boundaries are the cumulative block counts of the
+// four stages, so a caller can find where a stage ends.
+public class ResidualNetwork {
+    private prop ConvolutionUnit stem;
+    private prop MaximumPooling initialPooling;
+    private prop BasicResidualBlock[] basicBlocks;
+    private prop BottleneckResidualBlock[] bottleneckBlocks;
+    private prop int[] stageBoundaries;
+    private prop BatchNormalization finalNormalization;
+    private prop bool usesBottleneck;
+    private prop int featureCount;
+    private prop int classCount;
+    private prop Matrix classifierWeights;
+    private prop float64[] classifierBias;
+
+    construct(int[] stageBlockCounts, bool usesBottleneck, int classCount) {
+        if (stageBlockCounts.length != 4) {
+            throw new ArgumentException("a residual network needs four stage counts, not " + stageBlockCounts.length);
+        }
+        if (classCount <= 0) {
+            throw new ArgumentException("a residual network needs a positive class count, not " + classCount);
+        }
+        this.usesBottleneck = usesBottleneck;
+        this.classCount = classCount;
+        ConvolutionLayer stemLayer = new ConvolutionLayer(3, 64, 7, 7, Padding.symmetric(3, 3, PaddingMode.Zeros), 2, 2, 1, 1, 1, false);
+        this.stem = ConvolutionUnit.withBatchNormalization(stemLayer, new BatchNormalization(64), ActivationFunction.Relu);
+        this.initialPooling = new MaximumPooling(3, 3, Padding.symmetric(1, 1, PaddingMode.Zeros), 2, 2);
+        this.basicBlocks = [];
+        this.bottleneckBlocks = [];
+        this.stageBoundaries = [];
+        int[] widths = [64, 128, 256, 512];
+        int channels = 64;
+        for (int stage = 0; stage < widths.length; stage++) {
+            int repeats = stageBlockCounts[stage];
+            if (repeats <= 0) {
+                throw new ArgumentException("a residual stage needs a positive block count, not " + repeats);
+            }
+            int width = widths[stage];
+            int stageStride = stage == 0 ? 1 : 2;
+            for (int repeat = 0; repeat < repeats; repeat++) {
+                int blockStride = repeat == 0 ? stageStride : 1;
+                if (usesBottleneck) {
+                    this.bottleneckBlocks.add(new BottleneckResidualBlock(channels, width, blockStride));
+                    channels = width * 4;
+                } else {
+                    this.basicBlocks.add(new BasicResidualBlock(channels, width, blockStride));
+                    channels = width;
+                }
+            }
+            this.stageBoundaries.add(this.basicBlocks.length + this.bottleneckBlocks.length);
+        }
+        this.finalNormalization = new BatchNormalization(channels);
+        this.featureCount = channels;
+        this.classifierWeights = new Matrix(classCount, channels);
+        this.classifierBias = [];
+        for (int label = 0; label < classCount; label++) {
+            this.classifierBias.add(0.0);
+        }
+    }
+
+    public static ResidualNetwork withDepth(int depth, int classCount) {
+        if (depth == 18) {
+            return new ResidualNetwork([2, 2, 2, 2], false, classCount);
+        }
+        if (depth == 34) {
+            return new ResidualNetwork([3, 4, 6, 3], false, classCount);
+        }
+        if (depth == 50) {
+            return new ResidualNetwork([3, 4, 6, 3], true, classCount);
+        }
+        if (depth == 101) {
+            return new ResidualNetwork([3, 4, 23, 3], true, classCount);
+        }
+        if (depth == 152) {
+            return new ResidualNetwork([3, 8, 36, 3], true, classCount);
+        }
+        throw new ArgumentException("an unknown residual depth was requested: " + depth);
+    }
+
+    public ConvolutionUnit stemUnit() { return this.stem; }
+    public MaximumPooling initialPooling() { return this.initialPooling; }
+    public bool usesBottleneck() { return this.usesBottleneck; }
+    public int stageCount() { return this.stageBoundaries.length; }
+    public int stageBoundaryAt(int stage) { return this.stageBoundaries[stage]; }
+    public int blockCount() { return this.basicBlocks.length + this.bottleneckBlocks.length; }
+    public int basicBlockCount() { return this.basicBlocks.length; }
+    public int bottleneckBlockCount() { return this.bottleneckBlocks.length; }
+    public BasicResidualBlock basicBlockAt(int index) { return this.basicBlocks[index]; }
+    public BottleneckResidualBlock bottleneckBlockAt(int index) { return this.bottleneckBlocks[index]; }
+    public BatchNormalization finalNormalization() { return this.finalNormalization; }
+    public int featureCount() { return this.featureCount; }
+    public int classCount() { return this.classCount; }
+
+    public float64 classifierWeight(int label, int feature) {
+        return this.classifierWeights.at(label, feature);
+    }
+
+    public void setClassifierWeight(int label, int feature, float64 value) {
+        this.classifierWeights.set(label, feature, value);
+    }
+
+    public float64 classifierBiasAt(int label) {
+        return this.classifierBias[label];
+    }
+
+    public void setClassifierBias(int label, float64 value) {
+        this.classifierBias[label] = value;
+    }
+
+    // The pooled channel vector before the classifier.
+    public float64[] features(FeatureMap input) {
+        FeatureMap current = this.stem.forward(input);
+        current = this.initialPooling.forward(current);
+        int count = this.usesBottleneck ? this.bottleneckBlocks.length : this.basicBlocks.length;
+        for (int index = 0; index < count; index++) {
+            if (this.usesBottleneck) {
+                current = this.bottleneckBlocks[index].forward(current);
+            } else {
+                current = this.basicBlocks[index].forward(current);
+            }
+        }
+        current = this.finalNormalization.apply(current);
+        FeatureMap pooled = AdaptiveAveragePooling.global().forward(current);
+        return pooled.values();
+    }
+
+    public float64[] forward(FeatureMap input) {
+        float64[] pooled = this.features(input);
+        float64[] logits = this.classifierWeights.multiplyVector(pooled);
+        for (int label = 0; label < this.classCount; label++) {
+            logits[label] += this.classifierBias[label];
+        }
+        return logits;
+    }
+
+    public float64[] probabilities(FeatureMap input) {
+        return softmax(this.forward(input));
+    }
+}

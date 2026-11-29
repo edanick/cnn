@@ -1,0 +1,16 @@
+{
+    "name": "cnn",
+    "version": "0.1.0",
+    "description": "Convolutional networks: feature maps, convolution, pooling, normalization, activations, resizing and image-network families",
+    "author": "Silver",
+    "copyright": "Copyright 2026",
+    "type": "quicksilver",
+    "entry": "src/feature_map.sr",
+    "sources": [
+        "src"
+    ],
+    "imports": [
+        "deps/ndarray.qs"
+    ],
+    "output": "cnn.qs"
+}
